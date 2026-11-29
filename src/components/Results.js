@@ -66,6 +66,12 @@ export default function ResultsPCM_Aptitude() {
 
   const getAttempted = (u) => Object.keys(u.answers || {}).length;
 
+  const formatMarks = (u) => {
+    if (u.attemptStatus === "started") return "Not submitted";
+    if (u.manualReviewStatus === "pending" && u.totalMarks === 0) return `Pending review / ${u.overallMaxMarks || u.manualReviewMaxMarks}`;
+    return `${u.marks ?? "—"} / ${getAttempted(u)} / ${getTotalQuestions(u) || "—"}`;
+  };
+
   // ---------------- LOGIN ----------------
 
   const handleLogin = async () => {
@@ -186,11 +192,12 @@ export default function ResultsPCM_Aptitude() {
 
         Name: u.name,
 
-        College: u.college || "",
-        Branch: u.branch || "",
-        RollNumber: u.rollNumber || "",
+        EmployeeID: u.employeeId || "",
+        Designation: u.designation || "",
+        Department: u.department || "",
+        ...(results.some(x => x.rollNumber) ? { LegacyRollNumber: u.rollNumber || "", LegacyCollege: u.college || "", LegacyBranch: u.branch || "" } : {}),
 
-        Marks: `${u.marks} / ${attempted} / ${total || ""}`,
+        Marks: formatMarks(u),
 
         SubmittedAt: u.submittedAt?.toDate ? u.submittedAt.toDate().toLocaleString() : "N/A",
 
@@ -354,12 +361,13 @@ export default function ResultsPCM_Aptitude() {
 
           <p><b>Name:</b> ${user.name || ""}</p>
 
-          <p><b>College / University:</b> ${user.college || ""}</p>
-          <p><b>Roll Number:</b> ${user.rollNumber || ""}</p>
+          <p><b>Designation:</b> ${user.designation || ""}</p>
+          <p><b>Employee ID:</b> ${user.employeeId || ""}</p>
 
-          <p><b>Branch / Stream:</b> ${user.branch || ""}</p>
+          <p><b>Department:</b> ${user.department || ""}</p>
+          ${user.rollNumber ? `<p><b>Legacy Roll Number:</b> ${user.rollNumber}</p><p><b>Legacy College:</b> ${user.college || ""}</p><p><b>Legacy Branch:</b> ${user.branch || ""}</p>` : ""}
 
-          <p><b>Marks:</b> ${user.marks} / ${attempted} / ${total || ""}</p>
+          <p><b>Marks:</b> ${formatMarks(user)}</p>
 
           <p><b>Submitted At:</b> ${date}</p>
 
@@ -577,7 +585,7 @@ export default function ResultsPCM_Aptitude() {
 
           <div style={styles.titleRow}>
 
-            <h1 style={styles.pageTitle}>📊 Results Dashboard (Recruitment Assessment)</h1>
+            <h1 style={styles.pageTitle}>📊 Results Dashboard (Employee Training Assessment)</h1>
 
             <span style={styles.badge}>
 
@@ -741,10 +749,10 @@ export default function ResultsPCM_Aptitude() {
 
                   <th style={styles.th}>Name</th>
 
-                  <th style={styles.th}>College / University</th>
+                  <th style={styles.th}>Employee ID</th>
 
-                  <th style={styles.th}>Branch / Stream</th>
-                  <th style={styles.th}>Roll Number</th>
+                  <th style={styles.th}>Designation</th>
+                  <th style={styles.th}>Department</th>
 
                   <th style={styles.th}>Marks</th>
 
@@ -790,16 +798,16 @@ export default function ResultsPCM_Aptitude() {
 
                       </td>
 
-                      <td style={styles.td}>{r.college || "—"}</td>
+                      <td style={styles.td}>{r.employeeId || "—"}</td>
 
-                      <td style={styles.td}>{r.branch || "—"}</td>
-                      <td style={styles.td}>{r.rollNumber || "—"}</td>
+                      <td style={styles.td}>{r.designation || "—"}</td>
+                      <td style={styles.td}>{r.department || "—"}</td>
 
                       <td style={styles.td}>
 
                         <span style={styles.marksPill}>
 
-                          {r.marks} / {attempted} / {total || "—"}
+                          {formatMarks(r)}
 
                         </span>
 
@@ -917,9 +925,9 @@ export default function ResultsPCM_Aptitude() {
 
                   <p style={styles.muted}>
 
-                    {selectedAnswers.name} • {selectedAnswers.college || "—"} •{" "}
+                    {selectedAnswers.name} • {selectedAnswers.employeeId || "—"} • {selectedAnswers.designation || "—"} •{" "}
 
-                    {selectedAnswers.branch || "—"}
+                    {selectedAnswers.department || "—"}
 
                   </p>
 
@@ -939,33 +947,31 @@ export default function ResultsPCM_Aptitude() {
 
                   <div style={styles.metaCard}>
 
-                    <div style={styles.metaLabel}>College / University</div>
+                    <div style={styles.metaLabel}>Designation</div>
 
-                    <div style={styles.metaValue}>{selectedAnswers.college || "—"}</div>
-
-                  </div>
-
-                  <div style={styles.metaCard}>
-
-                    <div style={styles.metaLabel}>Branch / Stream</div>
-
-                    <div style={styles.metaValue}>{selectedAnswers.branch || "—"}</div>
+                    <div style={styles.metaValue}>{selectedAnswers.designation || "—"}</div>
 
                   </div>
 
                   <div style={styles.metaCard}>
 
-                    <div style={styles.metaLabel}>Roll Number</div>
-                    <div style={styles.metaValue}>{selectedAnswers.rollNumber || "—"}</div>
+                    <div style={styles.metaLabel}>Department</div>
+
+                    <div style={styles.metaValue}>{selectedAnswers.department || "—"}</div>
+
+                  </div>
+
+                  <div style={styles.metaCard}>
+
+                    <div style={styles.metaLabel}>Employee ID</div>
+                    <div style={styles.metaValue}>{selectedAnswers.employeeId || "—"}</div>
                   </div>
                   <div style={styles.metaCard}>
                     <div style={styles.metaLabel}>Marks</div>
 
                     <div style={styles.metaValue}>
 
-                      {selectedAnswers.marks} / {getAttempted(selectedAnswers)} /{" "}
-
-                      {getTotalQuestions(selectedAnswers) || "—"}
+                      {formatMarks(selectedAnswers)}
 
                     </div>
 
@@ -973,6 +979,7 @@ export default function ResultsPCM_Aptitude() {
 
                 </div>
 
+                {selectedAnswers.rollNumber && <p style={styles.muted}>Legacy record: {selectedAnswers.rollNumber} • {selectedAnswers.college || "—"} • {selectedAnswers.branch || "—"}</p>}
                 {!showQuestions && (
 
                   <div style={styles.answersBox}>
