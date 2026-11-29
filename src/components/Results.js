@@ -17,6 +17,8 @@ import {
   doc,
 
   writeBatch,
+  runTransaction,
+  serverTimestamp,
 
 } from "firebase/firestore";
 
@@ -36,6 +38,9 @@ export default function ResultsPCM_Aptitude() {
 
   const [selectedAnswers, setSelectedAnswers] = useState(null);
 
+  const [evaluationMode, setEvaluationMode] = useState(false);
+  const [gradeDraft, setGradeDraft] = useState({});
+  const [grading, setGrading] = useState(false);
   const [showQuestions, setShowQuestions] = useState(false);
 
   const [isAuthenticated, setIsAuthenticated] = useState(false);
@@ -67,9 +72,50 @@ export default function ResultsPCM_Aptitude() {
   const getAttempted = (u) => Object.keys(u.answers || {}).length;
 
   const formatMarks = (u) => {
+    if (u.gradingVersion === 2) return u.manualReviewStatus === "completed" ? `${u.marks} / ${u.overallMaxMarks} (${u.passStatus})` : `Objective: ${u.autoMarks} / ${u.autoMaxMarks} | Written pending`;
     if (u.attemptStatus === "started") return "Not submitted";
     if (u.manualReviewStatus === "pending" && u.totalMarks === 0) return `Pending review / ${u.overallMaxMarks || u.manualReviewMaxMarks}`;
     return `${u.marks ?? "—"} / ${getAttempted(u)} / ${getTotalQuestions(u) || "—"}`;
+  };
+
+  const openReview = (record, show = true, evaluate = false) => {
+    setEvaluationMode(evaluate);
+    setGradeDraft(record.manualMarks || {});
+    setSelectedAnswers(record);
+    setShowQuestions(show || record.gradingVersion === 2);
+  };
+  const saveReview = async () => {
+    if (!isAuthenticated || grading || selectedAnswers?.gradingVersion !== 2) return;
+    const record = selectedAnswers;
+    const written = record.questions.filter(q => q.manualReview);
+    const manualMarks = {};
+    for (const q of written) {
+      const raw = gradeDraft[q.id];
+      const n = Number(raw);
+      if (raw === undefined || String(raw).trim() === "" || !Number.isFinite(n) || n < 0 || n > q.points) {
+        alert(`Enter marks between 0 and ${q.points} for Q${q.sourceQuestion}.`); return;
+      }
+      manualMarks[q.id] = n;
+    }
+    setGrading(true);
+    try {
+      const patch = await runTransaction(db, async tx => {
+        const ref = doc(db, "quizResults", record.id);
+        const snap = await tx.get(ref);
+        if (!snap.exists() || snap.data().attemptStatus !== "submitted" || snap.data().gradingVersion !== 2) throw new Error("Invalid attempt");
+        const current = snap.data();
+        const autoMarks = current.questions.reduce((sum, q) => sum + (!q.manualReview && current.answers?.[q.id] === q.answerKey ? q.points : 0), 0);
+        const writtenMarks = Object.values(manualMarks).reduce((sum, n) => sum + n, 0);
+        const marks = autoMarks + writtenMarks;
+        const patch = { autoMarks, manualMarks, writtenMarks, marks, manualReviewStatus: "completed", passStatus: marks / current.overallMaxMarks >= 0.7 ? "Pass" : "Fail" };
+        tx.update(ref, {...patch, reviewedAt: serverTimestamp()});
+        return patch;
+      });
+      setResults(prev => prev.map(r => r.id === record.id ? {...r, ...patch} : r));
+      setSelectedAnswers(prev => prev?.id === record.id ? {...prev, ...patch} : prev);
+      alert("Marks saved successfully.");
+    } catch (err) { console.error(err); alert("Unable to save marks. Check Firestore permissions and connection."); }
+    finally { setGrading(false); }
   };
 
   // ---------------- LOGIN ----------------
@@ -198,6 +244,11 @@ export default function ResultsPCM_Aptitude() {
         ...(results.some(x => x.rollNumber) ? { LegacyRollNumber: u.rollNumber || "", LegacyCollege: u.college || "", LegacyBranch: u.branch || "" } : {}),
 
         Marks: formatMarks(u),
+        ObjectiveMarks: u.autoMarks ?? "",
+        WrittenMarks: u.writtenMarks ?? "",
+        FinalMarks: u.manualReviewStatus === "completed" ? u.marks : "",
+        EvaluationStatus: u.manualReviewStatus === "completed" ? "Evaluated" : u.manualReviewStatus === "pending" ? "Pending evaluation" : u.manualReviewStatus || "",
+        PassFail: u.passStatus || "",
 
         SubmittedAt: u.submittedAt?.toDate ? u.submittedAt.toDate().toLocaleString() : "N/A",
 
@@ -226,6 +277,7 @@ export default function ResultsPCM_Aptitude() {
   // ---------------- PRINT SINGLE ----------------
 
   const handlePrintSingle = (user) => {
+    const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
     const win = window.open("", "_blank");
 
@@ -279,7 +331,7 @@ export default function ResultsPCM_Aptitude() {
 
                 return `<li style="margin:6px 0;">
 
-                  ${renderOptText(opt)}
+                  ${esc(renderOptText(opt))}
 
                   ${isCorrect ? " ✅ <b>(Correct)</b>" : ""}
 
@@ -297,7 +349,7 @@ export default function ResultsPCM_Aptitude() {
 
               <div style="border:1px solid #ddd; padding:12px; border-radius:10px; margin:10px 0;">
 
-                <p style="margin:0 0 8px 0;"><b>Q${q.id}:</b> ${questionText}</p>
+                <p style="margin:0 0 8px 0;"><b>Q${q.sourceQuestion || q.id}:</b> ${esc(questionText)}</p>
 
                 <ol style="margin:0 0 8px 18px; padding:0;">
 
@@ -305,7 +357,8 @@ export default function ResultsPCM_Aptitude() {
 
                 </ol>
 
-                <p style="margin:0;"><b>Your Answer:</b> ${chosen || "Not Answered"}</p>
+                <p style="margin:0;"><b>Your Answer:</b> ${esc(chosen || "Not Answered")}</p>
+                ${user.gradingVersion === 2 ? `<p>Marks: ${q.manualReview ? (user.manualMarks?.[q.id] ?? "Pending") : (chosen === q.answerKey ? q.points : 0)} / ${q.points}</p>` : ""}
 
               </div>
 
@@ -323,7 +376,7 @@ export default function ResultsPCM_Aptitude() {
 
           ${Object.entries(user.answers || {})
 
-            .map(([id, ans]) => `<li><b>Q${id}:</b> ${ans}</li>`)
+            .map(([id, ans]) => `<li><b>Q${id}:</b> ${esc(ans)}</li>`)
 
             .join("")}
 
@@ -357,15 +410,15 @@ export default function ResultsPCM_Aptitude() {
 
         <div class="box">
 
-          <p><b>Quiz Title:</b> ${cleanText(user.quizTitle)}</p>
+          <p><b>Quiz Title:</b> ${esc(cleanText(user.quizTitle))}</p>
 
-          <p><b>Name:</b> ${user.name || ""}</p>
+          <p><b>Name:</b> ${esc(user.name || "")}</p>
 
-          <p><b>Designation:</b> ${user.designation || ""}</p>
-          <p><b>Employee ID:</b> ${user.employeeId || ""}</p>
+          <p><b>Designation:</b> ${esc(user.designation || "")}</p>
+          <p><b>Employee ID:</b> ${esc(user.employeeId || "")}</p>
 
-          <p><b>Department:</b> ${user.department || ""}</p>
-          ${user.rollNumber ? `<p><b>Legacy Roll Number:</b> ${user.rollNumber}</p><p><b>Legacy College:</b> ${user.college || ""}</p><p><b>Legacy Branch:</b> ${user.branch || ""}</p>` : ""}
+          <p><b>Department:</b> ${esc(user.department || "")}</p>
+          ${user.rollNumber ? `<p><b>Legacy Roll Number:</b> ${esc(user.rollNumber)}</p><p><b>Legacy College:</b> ${esc(user.college || "")}</p><p><b>Legacy Branch:</b> ${esc(user.branch || "")}</p>` : ""}
 
           <p><b>Marks:</b> ${formatMarks(user)}</p>
 
@@ -829,9 +882,7 @@ export default function ResultsPCM_Aptitude() {
 
                             onClick={() => {
 
-                              setSelectedAnswers(r);
-
-                              setShowQuestions(false);
+                              openReview(r, false);
 
                             }}
 
@@ -841,15 +892,19 @@ export default function ResultsPCM_Aptitude() {
 
                           </button>
 
+                          {r.gradingVersion === 2 && r.attemptStatus === "submitted" && (
+                            <button style={r.manualReviewStatus === "completed" ? styles.evaluatedBtn : styles.evaluateBtn} onClick={() => openReview(r, true, true)} title={r.manualReviewStatus === "completed" ? "Evaluation saved. Click to review or edit marks." : "Evaluate written answers"}>
+                              {r.manualReviewStatus === "completed" ? "✓ Evaluated" : "Evaluate"}
+                            </button>
+                          )}
+
                           <button
 
                             style={styles.questionsBtn}
 
                             onClick={() => {
 
-                              setSelectedAnswers(r);
-
-                              setShowQuestions(true);
+                              openReview(r);
 
                             }}
 
@@ -911,7 +966,7 @@ export default function ResultsPCM_Aptitude() {
 
           <div style={styles.modalOverlay} onClick={() => setSelectedAnswers(null)}>
 
-            <div style={styles.modal} onClick={(e) => e.stopPropagation()}>
+            <div role="dialog" aria-modal="true" aria-label={evaluationMode ? "Evaluate written answers" : "User answers"} style={styles.modal} onClick={(e) => e.stopPropagation()}>
 
               <div style={styles.modalHeader}>
 
@@ -919,7 +974,7 @@ export default function ResultsPCM_Aptitude() {
 
                   <h2 style={{ margin: 0 }}>
 
-                    {showQuestions ? "Questions & Answers" : "User Answers"}
+                    {evaluationMode ? "Evaluate Written Answers" : showQuestions ? "Questions & Answers" : "User Answers"}
 
                   </h2>
 
@@ -979,6 +1034,13 @@ export default function ResultsPCM_Aptitude() {
 
                 </div>
 
+                {evaluationMode && (
+                  <div style={styles.reviewSummary}>
+                    <div><div style={styles.metaLabel}>Objective marks · auto calculated</div><strong style={styles.score}>{selectedAnswers.autoMarks} / {selectedAnswers.autoMaxMarks}</strong></div>
+                    <div><div style={styles.metaLabel}>Written marks · saved</div><strong style={styles.score}>{selectedAnswers.writtenMarks ?? "—"} / {selectedAnswers.manualReviewMaxMarks ?? (selectedAnswers.overallMaxMarks - selectedAnswers.autoMaxMarks)}</strong></div>
+                    <div><div style={styles.metaLabel}>Evaluation status</div><strong style={{color: selectedAnswers.manualReviewStatus === "completed" ? "#86efac" : "#fcd34d"}}>{selectedAnswers.manualReviewStatus === "completed" ? "Evaluated" : "Pending evaluation"}</strong></div>
+                  </div>
+                )}
                 {selectedAnswers.rollNumber && <p style={styles.muted}>Legacy record: {selectedAnswers.rollNumber} • {selectedAnswers.college || "—"} • {selectedAnswers.branch || "—"}</p>}
                 {!showQuestions && (
 
@@ -1010,11 +1072,12 @@ export default function ResultsPCM_Aptitude() {
 
                   <div style={{ ...styles.answersBox, marginTop: "0px" }}>
 
-                    <h3 style={{ marginTop: 0 }}>Questions & Answers</h3>
+                    <h3 style={{ marginTop: 0 }}>{evaluationMode ? "Written responses" : "Questions & Answers"}</h3>
+                    {evaluationMode && <p style={{...styles.muted, marginBottom: 16}}>Review each employee response and enter the awarded marks. Objective marks are calculated automatically.</p>}
 
                     {Array.isArray(selectedAnswers.questions) ? (
 
-                      selectedAnswers.questions.map((q) => {
+                      selectedAnswers.questions.filter(q => !evaluationMode || q.manualReview).map((q) => {
 
                         const chosen = selectedAnswers.answers?.[q.id];
 
@@ -1048,9 +1111,10 @@ export default function ResultsPCM_Aptitude() {
 
                             <div style={styles.qLine}>
 
-                              <span style={styles.qBadge}>Q{q.id}</span>
+                              <span style={styles.qBadge}>Q{q.sourceQuestion || q.id}</span>
 
-                              <span style={{ fontWeight: 800 }}>{questionText}</span>
+                              <span style={{ fontWeight: 700, lineHeight: 1.6, flex: 1 }}>{questionText}</span>
+                              {q.manualReview && <span style={styles.pointBadge}>{q.points} mark{q.points !== 1 ? "s" : ""}</span>}
 
                             </div>
 
@@ -1102,7 +1166,8 @@ export default function ResultsPCM_Aptitude() {
 
                             <div style={styles.answerMeta}>
 
-                              <b>Your Answer:</b> {chosen || "Not Answered"}
+                              <div style={styles.responseLabel}>Employee Answer</div><div style={styles.responseText}>{chosen || "Not Answered"}</div>
+                              {selectedAnswers.gradingVersion === 2 && (q.manualReview ? <div style={styles.markRow}><label style={styles.markLabel}>Award marks <input type="number" min="0" max={q.points} step="any" disabled={grading} value={gradeDraft[q.id] ?? ""} onChange={e => setGradeDraft(prev => ({...prev, [q.id]: e.target.value}))} style={styles.markInput} /> <span style={styles.muted}>/ {q.points}</span></label></div> : <div>Auto marks: {chosen === q.answerKey ? q.points : 0} / {q.points}</div>)}
 
                             </div>
 
@@ -1122,13 +1187,15 @@ export default function ResultsPCM_Aptitude() {
 
                 )}
 
+              </div>
                 <div style={styles.modalFooter}>
+                  {selectedAnswers.gradingVersion === 2 && selectedAnswers.attemptStatus === "submitted" && <button style={styles.saveReviewBtn} disabled={grading} onClick={saveReview}>{grading ? "Saving..." : "Save Written Marks & Final Result"}</button>}
 
-                  <button style={styles.secondaryBtn} onClick={() => setShowQuestions((s) => !s)}>
+                  {!evaluationMode && <button style={styles.secondaryBtn} onClick={() => setShowQuestions((s) => !s)}>
 
                     {showQuestions ? "Hide Questions" : "Show Questions"}
 
-                  </button>
+                  </button>}
 
                   <button style={styles.printBtn} onClick={() => handlePrintSingle(selectedAnswers)}>
 
@@ -1166,8 +1233,6 @@ export default function ResultsPCM_Aptitude() {
 
                 </div>
 
-              </div>
-
             </div>
 
           </div>
@@ -1191,6 +1256,17 @@ export default function ResultsPCM_Aptitude() {
 // -------------------- STYLES (same look & feel) ------------------------
 
 const styles = {
+  evaluatedBtn: { padding: "8px 12px", borderRadius: 10, border: "1px solid #86efac", background: "#dcfce7", color: "#166534", cursor: "pointer", fontWeight: 800 },
+  evaluateBtn: { padding: "8px 12px", borderRadius: 10, border: "1px solid #34d399", background: "#047857", color: "#fff", cursor: "pointer", fontWeight: 800 },
+  saveReviewBtn: { padding: "12px 18px", borderRadius: 10, border: "1px solid #34d399", background: "#047857", color: "#fff", cursor: "pointer", fontWeight: 800 },
+  reviewSummary: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 18, background: "#162c3b", border: "1px solid #31516a", borderRadius: 14, padding: 20, marginBottom: 20 },
+  score: { display: "block", fontSize: 25, marginTop: 6, fontVariantNumeric: "tabular-nums" },
+  pointBadge: { flexShrink: 0, padding: "4px 9px", background: "#293b50", color: "#dbeafe", borderRadius: 7, fontSize: 12, fontWeight: 700 },
+  responseLabel: { fontSize: 11, textTransform: "uppercase", letterSpacing: 1, color: "#93c5fd", fontWeight: 800, marginBottom: 8 },
+  responseText: { whiteSpace: "pre-wrap", overflowWrap: "anywhere", lineHeight: 1.7, color: "#f1f5f9" },
+  markRow: { display: "flex", justifyContent: "flex-end", borderTop: "1px solid #334155", paddingTop: 14, marginTop: 14 },
+  markLabel: { display: "flex", alignItems: "center", gap: 10, fontWeight: 700 },
+  markInput: { width: 86, padding: "10px 12px", borderRadius: 8, border: "1px solid #60a5fa", background: "#0f172a", color: "#fff", fontSize: 17, fontWeight: 700 },
 
   loginContainer: {
 
@@ -1669,6 +1745,7 @@ const styles = {
   infoText: { color: "rgba(229,231,235,0.75)" },
 
   modalOverlay: {
+    boxSizing: "border-box",
 
     position: "fixed",
 
@@ -1696,9 +1773,13 @@ const styles = {
 
   modal: {
 
-    width: "min(720px, 100%)",
+    width: "min(1050px, 100%)",
+    maxHeight: "92vh",
+    display: "flex",
+    flexDirection: "column",
+    boxSizing: "border-box",
 
-    background: "rgba(17,24,39,0.88)",
+    background: "#111c2e",
 
     border: "1px solid rgba(255,255,255,0.12)",
 
@@ -1748,13 +1829,13 @@ const styles = {
 
   },
 
-  modalBody: { padding: "16px" },
+  modalBody: { padding: "22px", overflowY: "auto", minHeight: 0, flex: 1 },
 
   metaGrid: {
 
     display: "grid",
 
-    gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+    gridTemplateColumns: "repeat(auto-fit, minmax(155px, 1fr))",
 
     gap: "10px",
 
@@ -1835,7 +1916,10 @@ const styles = {
   },
 
   modalFooter: {
-
+    padding: "14px 22px",
+    borderTop: "1px solid #334155",
+    background: "#111c2e",
+    flexShrink: 0,
     display: "flex",
 
     gap: "10px",
@@ -1850,7 +1934,7 @@ const styles = {
 
   qBlock: {
 
-    padding: "12px",
+    padding: "20px",
 
     borderRadius: "14px",
 

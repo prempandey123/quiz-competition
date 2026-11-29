@@ -6,6 +6,13 @@ import { doc, runTransaction, updateDoc, serverTimestamp } from "firebase/firest
 
 // Assessment is available without a fixed date or time window.
 const PRESTART_COUNTDOWN_SECONDS = 10;
+const RULE_SLIDE_SECONDS = 4;
+const RULE_SLIDES = [
+  { icon: "⛔", title: "NO COPYING", detail: "Copying assessment questions is not allowed.", note: "Read carefully and answer independently.", accent: "#fbbf24" },
+  { icon: "▣", title: "NO SCREEN SWITCHING", detail: "Do not switch tabs, minimize or leave the exam window.", note: "Detected violations will automatically submit your assessment.", accent: "#fb7185" },
+  { icon: "⏱", title: "TIME LIMIT: 35 MINUTES", detail: "Your assessment will automatically submit when time runs out.", note: "Complete your answers before the timer reaches zero.", accent: "#67e8f9" },
+];
+const RULES_DURATION = RULE_SLIDES.length * RULE_SLIDE_SECONDS;
 
 const PRIVACY_NOTICE_VERSION = "employee-training-v1";
 const PRIVACY_NOTICE = {
@@ -44,9 +51,9 @@ export default function QuizPage() {
 
   const QUIZ_OVER = false;
 
-  // Each employee gets 60 minutes from the successful start of their assessment.
+  // Each employee gets 35 minutes from the successful start of their assessment.
 
-  const TOTAL_DURATION_MIN = 60;
+  const TOTAL_DURATION_MIN = 35;
 
   const TOTAL_DURATION_SEC = TOTAL_DURATION_MIN * 60;
 
@@ -60,10 +67,13 @@ export default function QuizPage() {
 
   const [timeLeft, setTimeLeft] = useState(TOTAL_DURATION_SEC);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [introEndsAt] = useState(() => Date.now() + PRESTART_COUNTDOWN_SECONDS * 1000);
+  const [introEndsAt, setIntroEndsAt] = useState(null);
   const examDeadlineRef = useRef(null);
-  const secondsUntilStart = Math.max(0, Math.ceil((introEndsAt - nowMs) / 1000));
-  const showFinalTenSeconds = !QUIZ_OVER && secondsUntilStart > 0;
+  const secondsUntilStart = introEndsAt === null ? 0 : Math.max(0, Math.ceil((introEndsAt - nowMs) / 1000));
+  const showIntro = !QUIZ_OVER && secondsUntilStart > 0;
+  const showFinalTenSeconds = showIntro && secondsUntilStart <= PRESTART_COUNTDOWN_SECONDS;
+  const ruleIndex = Math.min(RULE_SLIDES.length - 1, Math.max(0, Math.floor((RULES_DURATION + PRESTART_COUNTDOWN_SECONDS - secondsUntilStart) / RULE_SLIDE_SECONDS)));
+  const activeRule = RULE_SLIDES[ruleIndex];
   const introComplete = secondsUntilStart === 0;
 
   const [loading, setLoading] = useState(false);
@@ -117,430 +127,437 @@ export default function QuizPage() {
 
 const questions = useMemo(
     () => [
-    {
-        "id": 1,
-        "q_en": "The term “Process Approach” means",
-        "sourceQuestion": "1",
-        "points": 2,
-        "manualReview": true,
-        "options": [
-            {
-                "key": "A",
-                "en": "Process identification"
-            },
-            {
-                "key": "B",
-                "en": "Process management"
-            },
-            {
-                "key": "C",
-                "en": "Process interaction"
-            },
-            {
-                "key": "D",
-                "en": "All of the above"
-            },
-            {
-                "key": "E",
-                "en": "None of the above"
-            }
-        ]
-    },
-    {
-        "id": 2,
-        "q_en": "When reviewing conformance with clause 6.1.3 of ISO 14001 what would you be looking for:",
-        "sourceQuestion": "2",
-        "points": 2,
-        "manualReview": true,
-        "options": [
-            {
-                "key": "A",
-                "en": "a register of environmental legislation"
-            },
-            {
-                "key": "B",
-                "en": "a documented procedure"
-            },
-            {
-                "key": "C",
-                "en": "a procedure for identifying and having access to legal and other requirements."
-            },
-            {
-                "key": "D",
-                "en": "Copies of laws, regulations, codes of practice etc."
-            },
-            {
-                "key": "E",
-                "en": "all of the above?"
-            }
-        ]
-    },
-    {
-        "id": 3,
-        "q_en": "Which clause of ISO 14001 requires that objectives and targets are achieved?",
-        "sourceQuestion": "3",
-        "points": 2,
-        "manualReview": true,
-        "options": [
-            {
-                "key": "A",
-                "en": "6.1.2"
-            },
-            {
-                "key": "B",
-                "en": "6.2.1"
-            },
-            {
-                "key": "C",
-                "en": "6.2.2"
-            },
-            {
-                "key": "D",
-                "en": "All of the above"
-            },
-            {
-                "key": "E",
-                "en": "None of the above."
-            }
-        ]
-    },
-    {
-        "id": 4,
-        "q_en": "ISO 9001 require an organization to :",
-        "sourceQuestion": "4",
-        "points": 2,
-        "manualReview": true,
-        "options": [
-            {
-                "key": "A",
-                "en": "define and document a policy"
-            },
-            {
-                "key": "B",
-                "en": "carry out audits and reviews of the management system"
-            },
-            {
-                "key": "C",
-                "en": "carry out corrective actions"
-            },
-            {
-                "key": "D",
-                "en": "all of the above"
-            },
-            {
-                "key": "E",
-                "en": "none of the above"
-            }
-        ]
-    },
-    {
-        "id": 5,
-        "q_en": "Criteria for determining significance of impacts in case of ISO 14001:2026 can include:",
-        "sourceQuestion": "5",
-        "points": 2,
-        "manualReview": true,
-        "options": [
-            {
-                "key": "A",
-                "en": "severity of impact on the environment"
-            },
-            {
-                "key": "B",
-                "en": "frequency of occurrence"
-            },
-            {
-                "key": "C",
-                "en": "likelihood of occurrence"
-            },
-            {
-                "key": "D",
-                "en": "all of the above"
-            },
-            {
-                "key": "E",
-                "en": "none of the above"
-            }
-        ]
-    },
-    {
-        "id": 6,
-        "q_en": "Which clause in ISO 9001 requires the company to consider Quality Culture and Ethical Behavior while determining its issues:",
-        "sourceQuestion": "6",
-        "points": 2,
-        "manualReview": true,
-        "options": [
-            {
-                "key": "A",
-                "en": "9.1"
-            },
-            {
-                "key": "B",
-                "en": "8.2.2"
-            },
-            {
-                "key": "C",
-                "en": "4.1"
-            },
-            {
-                "key": "D",
-                "en": "10.2"
-            }
-        ]
-    },
-    {
-        "id": 7,
-        "q_en": "Mention the ISO 14001:2026 clause no.: “The organization shall establish, implement and maintain a process for periodically evaluating compliance with applicable legal requirements”.",
-        "sourceQuestion": "7A",
-        "points": 1,
-        "manualReview": true,
-        "type": "written",
-        "options": []
-    },
-    {
-        "id": 8,
-        "q_en": "Mention the ISO 14001:2026 clause no.: The management must ensure that roles, responsibilities & authorities are defined, and these are communicated within the organization.",
-        "sourceQuestion": "7B",
-        "points": 1,
-        "manualReview": true,
-        "type": "written",
-        "options": []
-    },
-    {
-        "id": 9,
-        "q_en": "Mention the ISO 9001:2026 clause no.: The organization must determine competence needs for personnel performing activities affecting quality.",
-        "sourceQuestion": "7C",
-        "points": 1,
-        "manualReview": true,
-        "type": "written",
-        "options": []
-    },
-    {
-        "id": 10,
-        "q_en": "Only HODs are responsible for achievement of EMS objectives",
-        "sourceQuestion": "8.1",
-        "points": 1,
-        "manualReview": true,
-        "options": [
-            {
-                "key": "A",
-                "en": "True"
-            },
-            {
-                "key": "B",
-                "en": "False"
-            }
-        ]
-    },
-    {
-        "id": 11,
-        "q_en": "Organisations must communicate relevant requirements to external providers",
-        "sourceQuestion": "8.2",
-        "points": 1,
-        "manualReview": true,
-        "options": [
-            {
-                "key": "A",
-                "en": "True"
-            },
-            {
-                "key": "B",
-                "en": "False"
-            }
-        ]
-    },
-    {
-        "id": 12,
-        "q_en": "The organization need not review its emergency preparedness and response plans and procedures after the occurrence of Environmental Incident or emergency situations.",
-        "sourceQuestion": "8.3",
-        "points": 1,
-        "manualReview": true,
-        "options": [
-            {
-                "key": "A",
-                "en": "True"
-            },
-            {
-                "key": "B",
-                "en": "False"
-            }
-        ]
-    },
-    {
-        "id": 13,
-        "q_en": "The requirement “Infrastructure needed to achieve conformity to product or service requirements” cannot be excluded from the requirements of ISO 9001",
-        "sourceQuestion": "8.4",
-        "points": 1,
-        "manualReview": true,
-        "options": [
-            {
-                "key": "A",
-                "en": "True"
-            },
-            {
-                "key": "B",
-                "en": "False"
-            }
-        ]
-    },
-    {
-        "id": 14,
-        "q_en": "All the Organisations must evaluate and select external providers based on their ability to supply product and services in accordance with the Organisation’s requirements as required by ISO 9001",
-        "sourceQuestion": "8.5",
-        "points": 1,
-        "manualReview": true,
-        "options": [
-            {
-                "key": "A",
-                "en": "True"
-            },
-            {
-                "key": "B",
-                "en": "False"
-            }
-        ]
-    },
-    {
-        "id": 15,
-        "q_en": "Select one correct Quality Inspection related clause as per QMS",
-        "sourceQuestion": "9",
-        "points": 1,
-        "manualReview": true,
-        "options": [
-            {
-                "key": "A",
-                "en": "8.6"
-            },
-            {
-                "key": "B",
-                "en": "7.3"
-            },
-            {
-                "key": "C",
-                "en": "8.5.3"
-            },
-            {
-                "key": "D",
-                "en": "None of the above"
-            }
-        ]
-    },
-    {
-        "id": 16,
-        "q_en": "What audit evidence one can look for to fulfil the requirement as per Clause 9.2.2 of ISO 14001:2026",
-        "sourceQuestion": "10",
-        "points": 1,
-        "manualReview": true,
-        "options": [
-            {
-                "key": "A",
-                "en": "PM Checklist"
-            },
-            {
-                "key": "B",
-                "en": "Quality Manual"
-            },
-            {
-                "key": "C",
-                "en": "Audit Programme"
-            },
-            {
-                "key": "D",
-                "en": "Control Plan"
-            }
-        ]
-    },
-    {
-        "id": 17,
-        "q_en": "Select correct term “Risk or Opportunity” from below definition: Uncertainty is the state, even partial, of deficiency of information related to, understanding or knowledge of, an event its consequence or likelihood.",
-        "sourceQuestion": "11",
-        "points": 1,
-        "manualReview": true,
-        "options": [
-            {
-                "key": "A",
-                "en": "Risk"
-            },
-            {
-                "key": "B",
-                "en": "Opportunity"
-            }
-        ]
-    },
-    {
-        "id": 18,
-        "q_en": "Considering ISO 14001:2026 Clause 6.1.2 identify total 5 environment aspects and their impacts of Hot and Cold Rolling Processes. Enter five aspect–impact pairs.",
-        "sourceQuestion": "12",
-        "points": 5,
-        "manualReview": true,
-        "type": "written",
-        "options": []
-    },
-    {
-        "id": 19,
-        "q_en": "During third internal audit cycle, in the Management Representative department the auditor observed that all 7 previous NCs raised during the second internal audit cycle are not formally closed out. On enquiring with the MR, he responds that individual departments implemented corrective action and results are usually discussed in Management Review Meeting. No other action is usually required. Will you raise NC or Not if so under which clause?",
-        "sourceQuestion": "13",
-        "points": 5,
-        "manualReview": true,
-        "type": "written",
-        "options": []
-    },
-    {
-        "id": 20,
-        "q_en": "What operational control you will opt for Air Emission from the process stack",
-        "sourceQuestion": "14",
-        "points": 1,
-        "manualReview": true,
-        "options": [
-            {
-                "key": "A",
-                "en": "Installing the water flow meter at the outlet."
-            },
-            {
-                "key": "B",
-                "en": "Installing the APCD"
-            },
-            {
-                "key": "C",
-                "en": "Wearing the Hard Helmet"
-            },
-            {
-                "key": "D",
-                "en": "Announcement through Public Address System."
-            }
-        ]
-    },
-    {
-        "id": 21,
-        "q_en": "Who is responsible to call Fire Brigade incase Major Fire breaks out in the factory as per “The Factory Act, 1948”",
-        "sourceQuestion": "15",
-        "points": 1,
-        "manualReview": true,
-        "options": [
-            {
-                "key": "A",
-                "en": "Any passerby"
-            },
-            {
-                "key": "B",
-                "en": "Owner/Occupier"
-            },
-            {
-                "key": "C",
-                "en": "Manager"
-            },
-            {
-                "key": "D",
-                "en": "Engineer"
-            }
-        ]
-    }
-],
+  {
+    "id": 1,
+    "q_en": "The term “Process Approach” means",
+    "sourceQuestion": "1",
+    "points": 2,
+    "manualReview": false,
+    "options": [
+      {
+        "key": "A",
+        "en": "Process identification"
+      },
+      {
+        "key": "B",
+        "en": "Process management"
+      },
+      {
+        "key": "C",
+        "en": "Process interaction"
+      },
+      {
+        "key": "D",
+        "en": "All of the above"
+      },
+      {
+        "key": "E",
+        "en": "None of the above"
+      }
+    ],
+    "answerKey": "D"
+  },
+  {
+    "id": 2,
+    "q_en": "When reviewing conformance with clause 6.1.3 of ISO 14001 what would you be looking for:",
+    "sourceQuestion": "2",
+    "points": 2,
+    "manualReview": false,
+    "options": [
+      {
+        "key": "A",
+        "en": "a register of environmental legislation"
+      },
+      {
+        "key": "B",
+        "en": "a documented procedure"
+      },
+      {
+        "key": "C",
+        "en": "a procedure for identifying and having access to legal and other requirements."
+      },
+      {
+        "key": "D",
+        "en": "Copies of laws, regulations, codes of practice etc."
+      },
+      {
+        "key": "E",
+        "en": "all of the above?"
+      }
+    ],
+    "answerKey": "E"
+  },
+  {
+    "id": 3,
+    "q_en": "Which clause of ISO 14001 requires that objectives and targets are achieved?",
+    "sourceQuestion": "3",
+    "points": 2,
+    "manualReview": false,
+    "options": [
+      {
+        "key": "A",
+        "en": "6.1.2"
+      },
+      {
+        "key": "B",
+        "en": "6.2.1"
+      },
+      {
+        "key": "C",
+        "en": "6.2.2"
+      },
+      {
+        "key": "D",
+        "en": "All of the above"
+      },
+      {
+        "key": "E",
+        "en": "None of the above."
+      }
+    ],
+    "answerKey": "C"
+  },
+  {
+    "id": 4,
+    "q_en": "ISO 9001 require an organization to :",
+    "sourceQuestion": "4",
+    "points": 2,
+    "manualReview": false,
+    "options": [
+      {
+        "key": "A",
+        "en": "define and document a policy"
+      },
+      {
+        "key": "B",
+        "en": "carry out audits and reviews of the management system"
+      },
+      {
+        "key": "C",
+        "en": "carry out corrective actions"
+      },
+      {
+        "key": "D",
+        "en": "all of the above"
+      },
+      {
+        "key": "E",
+        "en": "none of the above"
+      }
+    ],
+    "answerKey": "D"
+  },
+  {
+    "id": 5,
+    "q_en": "Criteria for determining significance of impacts in case of ISO 14001:2026 can include:",
+    "sourceQuestion": "5",
+    "points": 2,
+    "manualReview": false,
+    "options": [
+      {
+        "key": "A",
+        "en": "severity of impact on the environment"
+      },
+      {
+        "key": "B",
+        "en": "frequency of occurrence"
+      },
+      {
+        "key": "C",
+        "en": "likelihood of occurrence"
+      },
+      {
+        "key": "D",
+        "en": "all of the above"
+      },
+      {
+        "key": "E",
+        "en": "none of the above"
+      }
+    ],
+    "answerKey": "D"
+  },
+  {
+    "id": 6,
+    "q_en": "Which clause in ISO 9001 requires the company to consider Quality Culture and Ethical Behavior while determining its issues:",
+    "sourceQuestion": "6",
+    "points": 2,
+    "manualReview": false,
+    "options": [
+      {
+        "key": "A",
+        "en": "9.1"
+      },
+      {
+        "key": "B",
+        "en": "8.2.2"
+      },
+      {
+        "key": "C",
+        "en": "4.1"
+      },
+      {
+        "key": "D",
+        "en": "10.2"
+      }
+    ],
+    "answerKey": "C"
+  },
+  {
+    "id": 10,
+    "q_en": "Only HODs are responsible for achievement of EMS objectives",
+    "sourceQuestion": "8.1",
+    "points": 1,
+    "manualReview": false,
+    "options": [
+      {
+        "key": "A",
+        "en": "True"
+      },
+      {
+        "key": "B",
+        "en": "False"
+      }
+    ],
+    "answerKey": "B"
+  },
+  {
+    "id": 11,
+    "q_en": "Organisations must communicate relevant requirements to external providers",
+    "sourceQuestion": "8.2",
+    "points": 1,
+    "manualReview": false,
+    "options": [
+      {
+        "key": "A",
+        "en": "True"
+      },
+      {
+        "key": "B",
+        "en": "False"
+      }
+    ],
+    "answerKey": "A"
+  },
+  {
+    "id": 12,
+    "q_en": "The organization need not review its emergency preparedness and response plans and procedures after the occurrence of Environmental Incident or emergency situations.",
+    "sourceQuestion": "8.3",
+    "points": 1,
+    "manualReview": false,
+    "options": [
+      {
+        "key": "A",
+        "en": "True"
+      },
+      {
+        "key": "B",
+        "en": "False"
+      }
+    ],
+    "answerKey": "B"
+  },
+  {
+    "id": 13,
+    "q_en": "The requirement “Infrastructure needed to achieve conformity to product or service requirements” cannot be excluded from the requirements of ISO 9001",
+    "sourceQuestion": "8.4",
+    "points": 1,
+    "manualReview": false,
+    "options": [
+      {
+        "key": "A",
+        "en": "True"
+      },
+      {
+        "key": "B",
+        "en": "False"
+      }
+    ],
+    "answerKey": "B"
+  },
+  {
+    "id": 14,
+    "q_en": "All the Organisations must evaluate and select external providers based on their ability to supply product and services in accordance with the Organisation’s requirements as required by ISO 9001",
+    "sourceQuestion": "8.5",
+    "points": 1,
+    "manualReview": false,
+    "options": [
+      {
+        "key": "A",
+        "en": "True"
+      },
+      {
+        "key": "B",
+        "en": "False"
+      }
+    ],
+    "answerKey": "A"
+  },
+  {
+    "id": 15,
+    "q_en": "Select one correct Quality Inspection related clause as per QMS",
+    "sourceQuestion": "9",
+    "points": 1,
+    "manualReview": false,
+    "options": [
+      {
+        "key": "A",
+        "en": "8.6"
+      },
+      {
+        "key": "B",
+        "en": "7.3"
+      },
+      {
+        "key": "C",
+        "en": "8.5.3"
+      },
+      {
+        "key": "D",
+        "en": "None of the above"
+      }
+    ],
+    "answerKey": "A"
+  },
+  {
+    "id": 16,
+    "q_en": "What audit evidence one can look for to fulfil the requirement as per Clause 9.2.2 of ISO 14001:2026",
+    "sourceQuestion": "10",
+    "points": 1,
+    "manualReview": false,
+    "options": [
+      {
+        "key": "A",
+        "en": "PM Checklist"
+      },
+      {
+        "key": "B",
+        "en": "Quality Manual"
+      },
+      {
+        "key": "C",
+        "en": "Audit Programme"
+      },
+      {
+        "key": "D",
+        "en": "Control Plan"
+      }
+    ],
+    "answerKey": "C"
+  },
+  {
+    "id": 20,
+    "q_en": "What operational control you will opt for Air Emission from the process stack",
+    "sourceQuestion": "14",
+    "points": 1,
+    "manualReview": false,
+    "options": [
+      {
+        "key": "A",
+        "en": "Installing the water flow meter at the outlet."
+      },
+      {
+        "key": "B",
+        "en": "Installing the APCD"
+      },
+      {
+        "key": "C",
+        "en": "Wearing the Hard Helmet"
+      },
+      {
+        "key": "D",
+        "en": "Announcement through Public Address System."
+      }
+    ],
+    "answerKey": "B"
+  },
+  {
+    "id": 21,
+    "q_en": "Who is responsible to call Fire Brigade incase Major Fire breaks out in the factory as per “The Factory Act, 1948”",
+    "sourceQuestion": "15",
+    "points": 1,
+    "manualReview": false,
+    "options": [
+      {
+        "key": "A",
+        "en": "Any passerby"
+      },
+      {
+        "key": "B",
+        "en": "Owner/Occupier"
+      },
+      {
+        "key": "C",
+        "en": "Manager"
+      },
+      {
+        "key": "D",
+        "en": "Engineer"
+      }
+    ],
+    "answerKey": "B"
+  },
+  {
+    "id": 7,
+    "q_en": "Mention the ISO 14001:2026 clause no.: “The organization shall establish, implement and maintain a process for periodically evaluating compliance with applicable legal requirements”.",
+    "sourceQuestion": "7A",
+    "points": 1,
+    "manualReview": true,
+    "type": "written",
+    "options": []
+  },
+  {
+    "id": 8,
+    "q_en": "Mention the ISO 14001:2026 clause no.: The management must ensure that roles, responsibilities & authorities are defined, and these are communicated within the organization.",
+    "sourceQuestion": "7B",
+    "points": 1,
+    "manualReview": true,
+    "type": "written",
+    "options": []
+  },
+  {
+    "id": 9,
+    "q_en": "Mention the ISO 9001:2026 clause no.: The organization must determine competence needs for personnel performing activities affecting quality.",
+    "sourceQuestion": "7C",
+    "points": 1,
+    "manualReview": true,
+    "type": "written",
+    "options": []
+  },
+  {
+    "id": 17,
+    "q_en": "Select correct term “Risk or Opportunity” from below definition: Uncertainty is the state, even partial, of deficiency of information related to, understanding or knowledge of, an event its consequence or likelihood.",
+    "sourceQuestion": "11",
+    "points": 1,
+    "manualReview": true,
+    "options": [],
+    "type": "written"
+  },
+  {
+    "id": 18,
+    "q_en": "Considering ISO 14001:2026 Clause 6.1.2 identify total 5 environment aspects and their impacts of Hot and Cold Rolling Processes. Enter five aspect–impact pairs.",
+    "sourceQuestion": "12",
+    "points": 5,
+    "manualReview": true,
+    "type": "written",
+    "options": []
+  },
+  {
+    "id": 19,
+    "q_en": "During third internal audit cycle, in the Management Representative department the auditor observed that all 7 previous NCs raised during the second internal audit cycle are not formally closed out. On enquiring with the MR, he responds that individual departments implemented corrective action and results are usually discussed in Management Review Meeting. No other action is usually required. Will you raise NC or Not if so under which clause?",
+    "sourceQuestion": "13",
+    "points": 5,
+    "manualReview": true,
+    "type": "written",
+    "options": []
+  }
+].sort((a, b) => a.sourceQuestion.localeCompare(b.sourceQuestion, "en", { numeric: true })),
     []
   );
 
   const TOTAL_QUESTIONS_DISPLAY = questions.length;
 
-  const AUTO_GRADED_MARKS = questions.filter(q => !q.manualReview).length;
+  const AUTO_GRADED_MARKS = questions.filter(q => !q.manualReview).reduce((sum, q) => sum + q.points, 0);
   const REVIEW_MARKS = questions.filter(q => q.manualReview).reduce((sum, q) => sum + q.points, 0);
   const TOTAL_MARKS_DISPLAY = AUTO_GRADED_MARKS + REVIEW_MARKS;
 
@@ -586,7 +603,7 @@ const questions = useMemo(
       const deadline = examDeadlineRef.current;
       if (!deadline) return;
       const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-      setTimeLeft(remaining);
+      setTimeLeft(Math.min(TOTAL_DURATION_SEC, remaining));
       if (remaining === 0 && !isSubmittingRef.current) {
         latestSubmitRef.current?.("time_end");
       }
@@ -608,7 +625,7 @@ const questions = useMemo(
   const handleStart = async () => {
     // The introductory countdown is separate from the individual quiz timer.
     if (startInProgressRef.current) return;
-    if (QUIZ_OVER || Date.now() < introEndsAt) return;
+    if (QUIZ_OVER || startInProgressRef.current || quizStarted) return;
 
     if (!userData.name.trim() || !userData.employeeId.trim() ||
         !userData.designation.trim() || !userData.department.trim()) {
@@ -694,8 +711,11 @@ const questions = useMemo(
 
       attemptDocRef.current = resultRef;
       const committedStartTime = Date.now();
-      examDeadlineRef.current = committedStartTime + TOTAL_DURATION_SEC * 1000;
-      setTimeLeft(Math.max(0, Math.ceil((examDeadlineRef.current - committedStartTime) / 1000)));
+      const introEnd = committedStartTime + (RULES_DURATION + PRESTART_COUNTDOWN_SECONDS) * 1000;
+      setNowMs(committedStartTime);
+      setIntroEndsAt(introEnd);
+      examDeadlineRef.current = introEnd + TOTAL_DURATION_SEC * 1000;
+      setTimeLeft(TOTAL_DURATION_SEC);
       setQuizStarted(true);
       setSubmitted(false);
       setMarks(null);
@@ -747,7 +767,7 @@ const questions = useMemo(
     }
     setSubmissionReason(finalReason);
     let score = 0;
-    questions.forEach((q) => { if (isAnswerCorrect(q, answers[q.id])) score++; });
+    questions.forEach((q) => { if (isAnswerCorrect(q, answers[q.id])) score += q.points; });
     setMarks(score);
     setSubmitted(true);
     setQuizStarted(false);
@@ -769,7 +789,12 @@ const questions = useMemo(
       quizTitle,
       answers,
       marks: score,
-      totalMarks: AUTO_GRADED_MARKS,
+      autoMarks: score,
+      gradingVersion: 2,
+      manualMarks: {},
+      passingPercent: 70,
+      totalMarks: TOTAL_MARKS_DISPLAY,
+      autoMaxMarks: AUTO_GRADED_MARKS,
       overallMaxMarks: TOTAL_MARKS_DISPLAY,
       manualReviewMaxMarks: REVIEW_MARKS,
       manualReviewStatus: "pending",
@@ -1481,7 +1506,7 @@ const questions = useMemo(
               Assessment submitted for evaluation.
 
             </p>
-            <p style={{ textAlign: "center" }}>Total marks: {REVIEW_MARKS}. Result pending review.</p>
+            <p style={{ textAlign: "center" }}>Objective marks: {marks} / {AUTO_GRADED_MARKS}. Written evaluation pending ({REVIEW_MARKS} marks).</p>
 
           </div>
 
@@ -1493,14 +1518,23 @@ const questions = useMemo(
 
   }
 
-  if (!quizStarted) {
-
-    return (
-
-      <div style={styles.page}>
-
-        {/* A full-viewport visual countdown; the login form remains mounted underneath
-            so already entered employee details are never cleared or unmounted. */}
+  if (quizStarted && showIntro) {
+    return (<div style={styles.page}>
+        {showIntro && !showFinalTenSeconds && (
+          <div role="status" style={{ position: "fixed", inset: 0, zIndex: 1200, background: "radial-gradient(ellipse at 50% 25%, #243b63, #08111f 75%)", color: "white", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: "clamp(20px, 5vw, 72px)", textAlign: "center", boxSizing: "border-box", overflow: "auto" }}>
+            <style>{`@keyframes heroRuleEnter { from { opacity: 0; transform: translateY(24px) scale(.97); } to { opacity: 1; transform: translateY(0) scale(1); } } @keyframes heroRuleProgress { from { width: 0; } to { width: 100%; } } @media (prefers-reduced-motion: reduce) { .hero-rule-slide { animation: none !important; } }`}</style>
+            <div style={{ fontSize: "clamp(12px, 2vw, 20px)", letterSpacing: 3, fontWeight: 800, color: "#cbd5e1", marginBottom: 24 }}>HERO STEELS LIMITED • ASSESSMENT RULES</div>
+            <div key={ruleIndex} className="hero-rule-slide" style={{ width: "100%", maxWidth: 1000, animation: "heroRuleEnter .45s ease-out" }}>
+              <div aria-hidden="true" style={{ fontSize: "clamp(60px, 12vw, 120px)", color: activeRule.accent, lineHeight: 1.2 }}>{activeRule.icon}</div>
+              <h1 style={{ fontSize: "clamp(32px, 6vw, 76px)", lineHeight: 1.08, margin: "20px 0", color: activeRule.accent, fontWeight: 900 }}>{activeRule.title}</h1>
+              <p style={{ fontSize: "clamp(19px, 3vw, 38px)", lineHeight: 1.35, fontWeight: 700, margin: "0 auto 18px" }}>{activeRule.detail}</p>
+              <p style={{ fontSize: "clamp(15px, 2vw, 24px)", color: "#cbd5e1", lineHeight: 1.5 }}>{activeRule.note}</p>
+              <div style={{ height: 6, borderRadius: 8, background: "#334155", overflow: "hidden", maxWidth: 450, margin: "30px auto 16px" }}><div style={{ height: "100%", background: activeRule.accent, animation: `heroRuleProgress ${RULE_SLIDE_SECONDS}s linear forwards` }} /></div>
+            </div>
+            <div style={{ display: "flex", gap: 10, alignItems: "center" }}>{RULE_SLIDES.map((rule, i) => <span key={rule.title} style={{ width: i === ruleIndex ? 32 : 10, height: 10, borderRadius: 10, background: i === ruleIndex ? activeRule.accent : "#64748b" }} />)}</div>
+            <p style={{ color: "#94a3b8", fontWeight: 700 }}>Instruction {ruleIndex + 1} of {RULE_SLIDES.length} · Countdown follows</p>
+          </div>
+        )}
         {showFinalTenSeconds && (
           <div role="status" aria-live="off" style={{
             position: "fixed", inset: 0, width: "100%", height: "100dvh",
@@ -1511,7 +1545,7 @@ const questions = useMemo(
           }}>
             <style>{`@keyframes heroQuizPrestartSpin { to { transform: rotate(360deg); } }`}</style>
             <div style={{ fontSize: isMobile ? 19 : 25, fontWeight: 800, marginBottom: 30 }}>
-              Get ready! Registration opens in
+              Get ready! Assessment starts in
             </div>
             <div style={{ position: "relative", width: isMobile ? 195 : 250, height: isMobile ? 195 : 250,
               display: "flex", alignItems: "center", justifyContent: "center" }}>
@@ -1527,12 +1561,21 @@ const questions = useMemo(
             </div>
             <div style={{ marginTop: 32, maxWidth: 400, fontSize: isMobile ? 14 : 17,
               fontWeight: 600, lineHeight: 1.5 }}>
-              Enter your employee details and provide consent to start the assessment.
+              Your 35-minute assessment begins when the countdown reaches zero.
             </div>
           </div>
         )}
 
-        <div style={{ ...styles.container, visibility: showFinalTenSeconds ? "hidden" : "visible" }}>
+    </div>);
+  }
+
+  if (!quizStarted) {
+
+    return (
+
+      <div style={styles.page}>
+
+        <div style={{ ...styles.container, visibility: showIntro ? "hidden" : "visible" }}>
 
           <div style={styles.titleWrap}>
 
@@ -1587,12 +1630,12 @@ const questions = useMemo(
 
               <li>
 
-                Select one answer for objective questions. Enter written answers where indicated. All answers will be reviewed by the evaluator.
+                Select one answer for objective questions. Enter written answers where indicated. Objective answers are scored automatically. Written answers are evaluated by the administrator. Passing marks: 70%.
 
               </li>
 
               <li>The assessment is available at any time. Only one attempt per Employee ID is allowed.</li>
-              <li>The assessment will auto-submit 60 minutes after you successfully start it.</li>
+              <li>The assessment will auto-submit 35 minutes after you successfully start it.</li>
 
               <li>On supported browsers, Start Assessment opens fullscreen. Exiting fullscreen, switching tabs, minimizing, or moving to another window will automatically submit the assessment.</li>
               <li>Browsers and operating systems do not permit websites to disable Home, minimize, or app switching. Some mobile browsers cannot enter true fullscreen.</li>
@@ -1803,14 +1846,17 @@ const questions = useMemo(
         </div>
 
         {questions.map((q) => (
+          <div key={q.id}>
 
-          <div key={q.id} style={styles.question}>
+
+          <div style={styles.question}>
 
             <p style={styles.qTitle}>
 
               <b>
 
-                {q.id}. {q.q_en} {q.manualReview && <span>({q.points} {q.points === 1 ? "mark" : "marks"})</span>}
+                {q.sourceQuestion}. {q.q_en} <span>({q.points} {q.points === 1 ? "mark" : "marks"})</span>
+                <span style={{ display: "block", fontSize: 12, color: "#64748b", marginTop: 5 }}>{q.manualReview ? "Written answer" : q.sourceQuestion.startsWith("8.") ? "True / False" : "Multiple choice"}</span>
 
               </b>
 
@@ -1872,6 +1918,7 @@ const questions = useMemo(
 
           </div>
 
+          </div>
         ))}
 
         <div style={{ height: isMobile ? 105 : 90 }} aria-hidden="true" />
