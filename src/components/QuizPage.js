@@ -4,13 +4,20 @@ import { db } from "../firebase";
 
 import { doc, runTransaction, updateDoc, serverTimestamp } from "firebase/firestore";
 
-// Assessment is available without a fixed date or time window.
+// Fixed assessment schedule: 7 December 2026, Indian Standard Time.
+const QUIZ_OPEN_AT = Date.parse("2026-12-07T16:30:00+05:30");
+const QUIZ_CLOSE_AT = Date.parse("2026-12-07T18:00:00+05:30");
+const QUIZ_WINDOW_LABEL = "07 December 2026 | 04:30 PM – 06:00 PM (IST)";
+const TOTAL_DURATION_MIN = 20;
+const TOTAL_DURATION_SEC = TOTAL_DURATION_MIN * 60;
+const isQuizOpen = (now = Date.now()) => now >= QUIZ_OPEN_AT && now < QUIZ_CLOSE_AT;
+const getExamDeadline = (introEnd) => Math.min(introEnd + TOTAL_DURATION_SEC * 1000, QUIZ_CLOSE_AT);
 const PRESTART_COUNTDOWN_SECONDS = 10;
 const RULE_SLIDE_SECONDS = 4;
 const RULE_SLIDES = [
   { icon: "⛔", title: "NO COPYING", detail: "Copying assessment questions is not allowed.", note: "Read carefully and answer independently.", accent: "#fbbf24" },
   { icon: "▣", title: "NO SCREEN SWITCHING", detail: "Do not switch tabs, minimize or leave the exam window.", note: "Detected violations will automatically submit your assessment.", accent: "#fb7185" },
-  { icon: "⏱", title: "TIME LIMIT: 35 MINUTES", detail: "Your assessment will automatically submit when time runs out.", note: "Complete your answers before the timer reaches zero.", accent: "#67e8f9" },
+  { icon: "⏱", title: `TIME LIMIT: ${TOTAL_DURATION_MIN} MINUTES`, detail: "Your assessment will automatically submit when your timer ends or at 06:00 PM IST, whichever comes first.", note: "Complete your answers before the timer reaches zero.", accent: "#67e8f9" },
 ];
 const RULES_DURATION = RULE_SLIDES.length * RULE_SLIDE_SECONDS;
 
@@ -27,7 +34,7 @@ const PRIVACY_NOTICE = {
 const normalizeEmployeeId = (value) => String(value).normalize("NFKC").replace(/\s+/g, "").toUpperCase();
 
 const getAttemptDocRef = (employeeId) =>
-  doc(db, "quizResults", `employee_iso_awareness_20261126_${encodeURIComponent(normalizeEmployeeId(employeeId))}`);
+  doc(db, "quizResults", `employee_abb_plc_20261207_${encodeURIComponent(normalizeEmployeeId(employeeId))}`);
 
 export default function QuizPage() {
 
@@ -45,21 +52,12 @@ export default function QuizPage() {
 
   const [privacyConsent, setPrivacyConsent] = useState(false);
 
-  const quizTitle = "Hero Steels Quality & Environment Awareness Assessment - ISO 9001 & ISO 14001";
-
-  // ✅ QUIZ LIVE / CLOSE
-
-  const QUIZ_OVER = false;
-
-  // Each employee gets 35 minutes from the successful start of their assessment.
-
-  const TOTAL_DURATION_MIN = 35;
-
-  const TOTAL_DURATION_SEC = TOTAL_DURATION_MIN * 60;
+  const quizTitle = "Hero Steels – ABB AC500 PLC & Automation Builder Technical Quiz";
 
   const [quizStarted, setQuizStarted] = useState(false);
 
   const [answers, setAnswers] = useState({});
+  const answersRef = useRef({});
 
   const [submitted, setSubmitted] = useState(false);
 
@@ -67,10 +65,12 @@ export default function QuizPage() {
 
   const [timeLeft, setTimeLeft] = useState(TOTAL_DURATION_SEC);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const QUIZ_OVER = !isQuizOpen(nowMs);
+  const quizNotYetOpen = nowMs < QUIZ_OPEN_AT;
   const [introEndsAt, setIntroEndsAt] = useState(null);
   const examDeadlineRef = useRef(null);
   const secondsUntilStart = introEndsAt === null ? 0 : Math.max(0, Math.ceil((introEndsAt - nowMs) / 1000));
-  const showIntro = !QUIZ_OVER && secondsUntilStart > 0;
+  const showIntro = quizStarted && secondsUntilStart > 0;
   const showFinalTenSeconds = showIntro && secondsUntilStart <= PRESTART_COUNTDOWN_SECONDS;
   const ruleIndex = Math.min(RULE_SLIDES.length - 1, Math.max(0, Math.floor((RULES_DURATION + PRESTART_COUNTDOWN_SECONDS - secondsUntilStart) / RULE_SLIDE_SECONDS)));
   const activeRule = RULE_SLIDES[ruleIndex];
@@ -107,11 +107,12 @@ export default function QuizPage() {
 
   }, []);
 
-  // Keep the entry countdown accurate even if the tab is temporarily hidden.
+  // Refresh availability automatically and keep the entry countdown accurate.
   useEffect(() => {
     const syncClock = () => setNowMs(Date.now());
-    if (introComplete) return;
-    const interval = window.setInterval(syncClock, 100);
+    if (submitted || (quizStarted && introComplete)) return;
+    syncClock();
+    const interval = window.setInterval(syncClock, quizStarted ? 100 : 500);
     window.addEventListener("focus", syncClock);
     window.addEventListener("pageshow", syncClock);
     document.addEventListener("visibilitychange", syncClock);
@@ -121,437 +122,270 @@ export default function QuizPage() {
       window.removeEventListener("pageshow", syncClock);
       document.removeEventListener("visibilitychange", syncClock);
     };
-  }, [introComplete]);
+  }, [introComplete, quizStarted, submitted]);
 
-  // ✅ Questions placeholder - aap questions doge to yaha replace kar denge
-
-const questions = useMemo(
+  // Questions and objective answer keys from the supplied ABB PLC quiz PDF.
+  // Written questions carry 5 marks each and are reviewed manually.
+  const questions = useMemo(
     () => [
-  {
-    "id": 1,
-    "q_en": "The term “Process Approach” means",
-    "sourceQuestion": "1",
-    "points": 2,
-    "manualReview": false,
-    "options": [
       {
-        "key": "A",
-        "en": "Process identification"
+        "id": 1,
+        "q_en": "In the ABB AC500 PLC system, what is the maximum number of centralized S500 I/O expansion modules that can be directly attached to a single processor module or terminal base?",
+        "sourceQuestion": "1",
+        "points": 2,
+        "manualReview": false,
+        "type": "mcq",
+        "options": [
+          {
+            "key": "A",
+            "en": "5 modules"
+          },
+          {
+            "key": "B",
+            "en": "8 modules"
+          },
+          {
+            "key": "C",
+            "en": "10 modules"
+          },
+          {
+            "key": "D",
+            "en": "16 modules"
+          }
+        ],
+        "answerKey": "C"
       },
       {
-        "key": "B",
-        "en": "Process management"
+        "id": 2,
+        "q_en": "Which signal level and data transmission speed are specified for the synchronized serial I/O bus linking AC500 CPU and attached I/O terminal units?",
+        "sourceQuestion": "2",
+        "points": 2,
+        "manualReview": false,
+        "type": "mcq",
+        "options": [
+          {
+            "key": "A",
+            "en": "24 V DC signal level at 100 Mb/s"
+          },
+          {
+            "key": "B",
+            "en": "3.3 V DC ± 10 % signal level at 1.8 Mb/s"
+          },
+          {
+            "key": "C",
+            "en": "5 V DC signal level at 500 kb/s"
+          },
+          {
+            "key": "D",
+            "en": "12 V DC signal level at 10 Mb/s"
+          }
+        ],
+        "answerKey": "B"
       },
       {
-        "key": "C",
-        "en": "Process interaction"
+        "id": 3,
+        "q_en": "How can you distinguish between an AC500 V2 processor module and an AC500 V3 processor module from the module type designation?",
+        "sourceQuestion": "3",
+        "points": 2,
+        "manualReview": false,
+        "type": "mcq",
+        "options": [
+          {
+            "key": "A",
+            "en": "V2 uses type 'PM' followed by 3 digits (e.g. PM595); V3 uses 'PM' followed by 4 digits (e.g. PM5670/PM5675)"
+          },
+          {
+            "key": "B",
+            "en": "V2 uses type 'CPU' while V3 uses type 'PM'"
+          },
+          {
+            "key": "C",
+            "en": "V2 has integrated Ethernet while V3 only supports serial communication"
+          },
+          {
+            "key": "D",
+            "en": "V2 uses yellow housings while V3 uses black housings"
+          }
+        ],
+        "answerKey": "A"
       },
       {
-        "key": "D",
-        "en": "All of the above"
+        "id": 4,
+        "q_en": "Which option board for the AC500-eCo V3 has the highest power dissipation and MUST always be installed in the lowest option board slot (Slot 3)?",
+        "sourceQuestion": "4",
+        "points": 2,
+        "manualReview": false,
+        "type": "mcq",
+        "options": [
+          {
+            "key": "A",
+            "en": "TA5142-RS485 serial option board"
+          },
+          {
+            "key": "B",
+            "en": "TA5101-4DI digital input board"
+          },
+          {
+            "key": "C",
+            "en": "TA5126-2AO-UI analog output board"
+          },
+          {
+            "key": "D",
+            "en": "TA5131-RTC real-time clock board"
+          }
+        ],
+        "answerKey": "C"
       },
       {
-        "key": "E",
-        "en": "None of the above"
+        "id": 5,
+        "q_en": "In Automation Builder, which IEC 61131-3 programming language is best suited for interlocking sequential state machines like motor control and batch sequences?",
+        "sourceQuestion": "5",
+        "points": 2,
+        "manualReview": false,
+        "type": "mcq",
+        "options": [
+          {
+            "key": "A",
+            "en": "Instruction List (IL)"
+          },
+          {
+            "key": "B",
+            "en": "Sequential Function Chart (SFC)"
+          },
+          {
+            "key": "C",
+            "en": "Continuous Function Chart (CFC) only"
+          },
+          {
+            "key": "D",
+            "en": "Structured Text (ST) only"
+          }
+        ],
+        "answerKey": "B"
+      },
+      {
+        "id": 6,
+        "q_en": "Statement: Hot swapping (pulling and plugging modules during system operation) is permitted for processor modules (CPUs) and communication interface modules in the AC500 architecture.",
+        "sourceQuestion": "6",
+        "points": 1,
+        "manualReview": false,
+        "type": "truefalse",
+        "options": [
+          {
+            "key": "A",
+            "en": "True"
+          },
+          {
+            "key": "B",
+            "en": "False"
+          }
+        ],
+        "answerKey": "B"
+      },
+      {
+        "id": 7,
+        "q_en": "Statement: The internal logic supply (terminals L+/M) and the process-side supply (terminals UP/ZP) on AC500 PLCs are galvanically isolated.",
+        "sourceQuestion": "7",
+        "points": 1,
+        "manualReview": false,
+        "type": "truefalse",
+        "options": [
+          {
+            "key": "A",
+            "en": "True"
+          },
+          {
+            "key": "B",
+            "en": "False"
+          }
+        ],
+        "answerKey": "A"
+      },
+      {
+        "id": 8,
+        "q_en": "Statement: In Automation Builder, offline simulation allows engineers to execute and test IEC 61131-3 PLC code logic without connecting a physical PLC controller.",
+        "sourceQuestion": "8",
+        "points": 1,
+        "manualReview": false,
+        "type": "truefalse",
+        "options": [
+          {
+            "key": "A",
+            "en": "True"
+          },
+          {
+            "key": "B",
+            "en": "False"
+          }
+        ],
+        "answerKey": "A"
+      },
+      {
+        "id": 9,
+        "q_en": "Statement: Vertical mounting of AC500 PLC modules is forbidden under all circumstances due to physical DIN rail latching limitations.",
+        "sourceQuestion": "9",
+        "points": 1,
+        "manualReview": false,
+        "type": "truefalse",
+        "options": [
+          {
+            "key": "A",
+            "en": "True"
+          },
+          {
+            "key": "B",
+            "en": "False"
+          }
+        ],
+        "answerKey": "B"
+      },
+      {
+        "id": 10,
+        "q_en": "Statement: A 3-wire motor start/stop control program in Ladder Diagram uses a normally closed (NC) Stop contact, a normally open (NO) Start contact, and a latching seal-in contact wired in parallel with the Start button.",
+        "sourceQuestion": "10",
+        "points": 1,
+        "manualReview": false,
+        "type": "truefalse",
+        "options": [
+          {
+            "key": "A",
+            "en": "True"
+          },
+          {
+            "key": "B",
+            "en": "False"
+          }
+        ],
+        "answerKey": "A"
+      },
+      {
+        "id": 11,
+        "q_en": "IEC 61131-3 Motor Start/Stop Logic Implementation\nExplain the step-by-step logic execution of a standard motor holding circuit in Structured Text (ST) or Ladder Diagram (LD) created within Automation Builder. Specifically, explain how the seal-in mechanism maintains motor operation after the momentary 'Start' button is released, and why the 'Stop' pushbutton must be configured as a Normally Closed (NC) physical input for fail-safe operation.",
+        "sourceQuestion": "11",
+        "points": 5,
+        "manualReview": true,
+        "type": "written",
+        "options": []
+      },
+      {
+        "id": 12,
+        "q_en": "Centralized vs. Decentralized I/O Architecture Setup\nDescribe the hardware and network architecture required to expand an AC500 PLC station with remote/decentralized I/O across an industrial Ethernet network using Modbus/TCP or PROFINET. Contrast this with a centralized I/O expansion.",
+        "sourceQuestion": "12",
+        "points": 5,
+        "manualReview": true,
+        "type": "written",
+        "options": []
+      },
+      {
+        "id": 13,
+        "q_en": "Power Supply Isolation & Grounding Best Practices\nAccording to the ABB AC500 system manual, what grounding and equipotential bonding guidelines must be followed in control cabinet installation to prevent EMC interference and signal corruption on high-speed communication lines?",
+        "sourceQuestion": "13",
+        "points": 5,
+        "manualReview": true,
+        "type": "written",
+        "options": []
       }
     ],
-    "answerKey": "D"
-  },
-  {
-    "id": 2,
-    "q_en": "When reviewing conformance with clause 6.1.3 of ISO 14001 what would you be looking for:",
-    "sourceQuestion": "2",
-    "points": 2,
-    "manualReview": false,
-    "options": [
-      {
-        "key": "A",
-        "en": "a register of environmental legislation"
-      },
-      {
-        "key": "B",
-        "en": "a documented procedure"
-      },
-      {
-        "key": "C",
-        "en": "a procedure for identifying and having access to legal and other requirements."
-      },
-      {
-        "key": "D",
-        "en": "Copies of laws, regulations, codes of practice etc."
-      },
-      {
-        "key": "E",
-        "en": "all of the above?"
-      }
-    ],
-    "answerKey": "E"
-  },
-  {
-    "id": 3,
-    "q_en": "Which clause of ISO 14001 requires that objectives and targets are achieved?",
-    "sourceQuestion": "3",
-    "points": 2,
-    "manualReview": false,
-    "options": [
-      {
-        "key": "A",
-        "en": "6.1.2"
-      },
-      {
-        "key": "B",
-        "en": "6.2.1"
-      },
-      {
-        "key": "C",
-        "en": "6.2.2"
-      },
-      {
-        "key": "D",
-        "en": "All of the above"
-      },
-      {
-        "key": "E",
-        "en": "None of the above."
-      }
-    ],
-    "answerKey": "C"
-  },
-  {
-    "id": 4,
-    "q_en": "ISO 9001 require an organization to :",
-    "sourceQuestion": "4",
-    "points": 2,
-    "manualReview": false,
-    "options": [
-      {
-        "key": "A",
-        "en": "define and document a policy"
-      },
-      {
-        "key": "B",
-        "en": "carry out audits and reviews of the management system"
-      },
-      {
-        "key": "C",
-        "en": "carry out corrective actions"
-      },
-      {
-        "key": "D",
-        "en": "all of the above"
-      },
-      {
-        "key": "E",
-        "en": "none of the above"
-      }
-    ],
-    "answerKey": "D"
-  },
-  {
-    "id": 5,
-    "q_en": "Criteria for determining significance of impacts in case of ISO 14001:2026 can include:",
-    "sourceQuestion": "5",
-    "points": 2,
-    "manualReview": false,
-    "options": [
-      {
-        "key": "A",
-        "en": "severity of impact on the environment"
-      },
-      {
-        "key": "B",
-        "en": "frequency of occurrence"
-      },
-      {
-        "key": "C",
-        "en": "likelihood of occurrence"
-      },
-      {
-        "key": "D",
-        "en": "all of the above"
-      },
-      {
-        "key": "E",
-        "en": "none of the above"
-      }
-    ],
-    "answerKey": "D"
-  },
-  {
-    "id": 6,
-    "q_en": "Which clause in ISO 9001 requires the company to consider Quality Culture and Ethical Behavior while determining its issues:",
-    "sourceQuestion": "6",
-    "points": 2,
-    "manualReview": false,
-    "options": [
-      {
-        "key": "A",
-        "en": "9.1"
-      },
-      {
-        "key": "B",
-        "en": "8.2.2"
-      },
-      {
-        "key": "C",
-        "en": "4.1"
-      },
-      {
-        "key": "D",
-        "en": "10.2"
-      }
-    ],
-    "answerKey": "C"
-  },
-  {
-    "id": 10,
-    "q_en": "Only HODs are responsible for achievement of EMS objectives",
-    "sourceQuestion": "8.1",
-    "points": 1,
-    "manualReview": false,
-    "options": [
-      {
-        "key": "A",
-        "en": "True"
-      },
-      {
-        "key": "B",
-        "en": "False"
-      }
-    ],
-    "answerKey": "B"
-  },
-  {
-    "id": 11,
-    "q_en": "Organisations must communicate relevant requirements to external providers",
-    "sourceQuestion": "8.2",
-    "points": 1,
-    "manualReview": false,
-    "options": [
-      {
-        "key": "A",
-        "en": "True"
-      },
-      {
-        "key": "B",
-        "en": "False"
-      }
-    ],
-    "answerKey": "A"
-  },
-  {
-    "id": 12,
-    "q_en": "The organization need not review its emergency preparedness and response plans and procedures after the occurrence of Environmental Incident or emergency situations.",
-    "sourceQuestion": "8.3",
-    "points": 1,
-    "manualReview": false,
-    "options": [
-      {
-        "key": "A",
-        "en": "True"
-      },
-      {
-        "key": "B",
-        "en": "False"
-      }
-    ],
-    "answerKey": "B"
-  },
-  {
-    "id": 13,
-    "q_en": "The requirement “Infrastructure needed to achieve conformity to product or service requirements” cannot be excluded from the requirements of ISO 9001",
-    "sourceQuestion": "8.4",
-    "points": 1,
-    "manualReview": false,
-    "options": [
-      {
-        "key": "A",
-        "en": "True"
-      },
-      {
-        "key": "B",
-        "en": "False"
-      }
-    ],
-    "answerKey": "B"
-  },
-  {
-    "id": 14,
-    "q_en": "All the Organisations must evaluate and select external providers based on their ability to supply product and services in accordance with the Organisation’s requirements as required by ISO 9001",
-    "sourceQuestion": "8.5",
-    "points": 1,
-    "manualReview": false,
-    "options": [
-      {
-        "key": "A",
-        "en": "True"
-      },
-      {
-        "key": "B",
-        "en": "False"
-      }
-    ],
-    "answerKey": "A"
-  },
-  {
-    "id": 15,
-    "q_en": "Select one correct Quality Inspection related clause as per QMS",
-    "sourceQuestion": "9",
-    "points": 1,
-    "manualReview": false,
-    "options": [
-      {
-        "key": "A",
-        "en": "8.6"
-      },
-      {
-        "key": "B",
-        "en": "7.3"
-      },
-      {
-        "key": "C",
-        "en": "8.5.3"
-      },
-      {
-        "key": "D",
-        "en": "None of the above"
-      }
-    ],
-    "answerKey": "A"
-  },
-  {
-    "id": 16,
-    "q_en": "What audit evidence one can look for to fulfil the requirement as per Clause 9.2.2 of ISO 14001:2026",
-    "sourceQuestion": "10",
-    "points": 1,
-    "manualReview": false,
-    "options": [
-      {
-        "key": "A",
-        "en": "PM Checklist"
-      },
-      {
-        "key": "B",
-        "en": "Quality Manual"
-      },
-      {
-        "key": "C",
-        "en": "Audit Programme"
-      },
-      {
-        "key": "D",
-        "en": "Control Plan"
-      }
-    ],
-    "answerKey": "C"
-  },
-  {
-    "id": 20,
-    "q_en": "What operational control you will opt for Air Emission from the process stack",
-    "sourceQuestion": "14",
-    "points": 1,
-    "manualReview": false,
-    "options": [
-      {
-        "key": "A",
-        "en": "Installing the water flow meter at the outlet."
-      },
-      {
-        "key": "B",
-        "en": "Installing the APCD"
-      },
-      {
-        "key": "C",
-        "en": "Wearing the Hard Helmet"
-      },
-      {
-        "key": "D",
-        "en": "Announcement through Public Address System."
-      }
-    ],
-    "answerKey": "B"
-  },
-  {
-    "id": 21,
-    "q_en": "Who is responsible to call Fire Brigade incase Major Fire breaks out in the factory as per “The Factory Act, 1948”",
-    "sourceQuestion": "15",
-    "points": 1,
-    "manualReview": false,
-    "options": [
-      {
-        "key": "A",
-        "en": "Any passerby"
-      },
-      {
-        "key": "B",
-        "en": "Owner/Occupier"
-      },
-      {
-        "key": "C",
-        "en": "Manager"
-      },
-      {
-        "key": "D",
-        "en": "Engineer"
-      }
-    ],
-    "answerKey": "B"
-  },
-  {
-    "id": 7,
-    "q_en": "Mention the ISO 14001:2026 clause no.: “The organization shall establish, implement and maintain a process for periodically evaluating compliance with applicable legal requirements”.",
-    "sourceQuestion": "7A",
-    "points": 1,
-    "manualReview": true,
-    "type": "written",
-    "options": []
-  },
-  {
-    "id": 8,
-    "q_en": "Mention the ISO 14001:2026 clause no.: The management must ensure that roles, responsibilities & authorities are defined, and these are communicated within the organization.",
-    "sourceQuestion": "7B",
-    "points": 1,
-    "manualReview": true,
-    "type": "written",
-    "options": []
-  },
-  {
-    "id": 9,
-    "q_en": "Mention the ISO 9001:2026 clause no.: The organization must determine competence needs for personnel performing activities affecting quality.",
-    "sourceQuestion": "7C",
-    "points": 1,
-    "manualReview": true,
-    "type": "written",
-    "options": []
-  },
-  {
-    "id": 17,
-    "q_en": "Select correct term “Risk or Opportunity” from below definition: Uncertainty is the state, even partial, of deficiency of information related to, understanding or knowledge of, an event its consequence or likelihood.",
-    "sourceQuestion": "11",
-    "points": 1,
-    "manualReview": true,
-    "options": [],
-    "type": "written"
-  },
-  {
-    "id": 18,
-    "q_en": "Considering ISO 14001:2026 Clause 6.1.2 identify total 5 environment aspects and their impacts of Hot and Cold Rolling Processes. Enter five aspect–impact pairs.",
-    "sourceQuestion": "12",
-    "points": 5,
-    "manualReview": true,
-    "type": "written",
-    "options": []
-  },
-  {
-    "id": 19,
-    "q_en": "During third internal audit cycle, in the Management Representative department the auditor observed that all 7 previous NCs raised during the second internal audit cycle are not formally closed out. On enquiring with the MR, he responds that individual departments implemented corrective action and results are usually discussed in Management Review Meeting. No other action is usually required. Will you raise NC or Not if so under which clause?",
-    "sourceQuestion": "13",
-    "points": 5,
-    "manualReview": true,
-    "type": "written",
-    "options": []
-  }
-].sort((a, b) => a.sourceQuestion.localeCompare(b.sourceQuestion, "en", { numeric: true })),
     []
   );
 
@@ -571,7 +405,13 @@ const questions = useMemo(
 
   const handleChange = (id, val) => {
 
-    setAnswers((prev) => ({ ...prev, [id]: val }));
+    if (!quizStarted || isSubmittingRef.current) return;
+    if (Date.now() >= examDeadlineRef.current) {
+      latestSubmitRef.current?.(Date.now() >= QUIZ_CLOSE_AT ? "window_end" : "time_end");
+      return;
+    }
+    answersRef.current = { ...answersRef.current, [id]: val };
+    setAnswers(answersRef.current);
 
   };
 
@@ -595,7 +435,7 @@ const questions = useMemo(
   };
 
   // Use actual clock time rather than counting ticks: background tabs may throttle timers.
-  // The deadline is individual to each employee attempt.
+  // Deadline is the earlier of the individual timer and the common closing time.
   useEffect(() => {
     if (!quizStarted || submitted) return;
 
@@ -605,7 +445,7 @@ const questions = useMemo(
       const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
       setTimeLeft(Math.min(TOTAL_DURATION_SEC, remaining));
       if (remaining === 0 && !isSubmittingRef.current) {
-        latestSubmitRef.current?.("time_end");
+        latestSubmitRef.current?.(deadline === QUIZ_CLOSE_AT ? "window_end" : "time_end");
       }
     };
 
@@ -625,7 +465,12 @@ const questions = useMemo(
   const handleStart = async () => {
     // The introductory countdown is separate from the individual quiz timer.
     if (startInProgressRef.current) return;
-    if (QUIZ_OVER || startInProgressRef.current || quizStarted) return;
+    if (quizStarted || submitted) return;
+    if (!isQuizOpen()) {
+      setNowMs(Date.now());
+      window.alert("The assessment is available only on " + QUIZ_WINDOW_LABEL);
+      return;
+    }
 
     if (!userData.name.trim() || !userData.employeeId.trim() ||
         !userData.designation.trim() || !userData.department.trim()) {
@@ -677,7 +522,17 @@ const questions = useMemo(
       const resultRef = getAttemptDocRef(userData.employeeId);
       try {
         await runTransaction(db, async (transaction) => {
+          if (!isQuizOpen()) {
+            const closed = new Error("Assessment window closed.");
+            closed.code = "quiz-window-closed";
+            throw closed;
+          }
           const existing = await transaction.get(resultRef);
+          if (!isQuizOpen()) {
+            const closed = new Error("Assessment window closed.");
+            closed.code = "quiz-window-closed";
+            throw closed;
+          }
           if (existing.exists()) {
             const duplicate = new Error("This Employee ID has already started or completed the assessment. Only ONE attempt is allowed.");
             duplicate.code = "employee-id-already-used";
@@ -702,6 +557,9 @@ const questions = useMemo(
       } catch (error) {
         if (error?.code === "employee-id-already-used") {
           window.alert("Attempt Not Allowed!\n\nThis Employee ID has already attempted the assessment. A second attempt is NOT allowed.");
+        } else if (error?.code === "quiz-window-closed") {
+          setNowMs(Date.now());
+          window.alert("The assessment window has closed. No new attempt is allowed.");
         } else {
           console.error("Could not verify/reserve Employee ID in Firestore:", error);
           window.alert("Unable to verify your Employee ID with the server. Please check your internet connection and Firebase permissions, then try again. The test has NOT started.");
@@ -711,15 +569,18 @@ const questions = useMemo(
 
       attemptDocRef.current = resultRef;
       const committedStartTime = Date.now();
-      const introEnd = committedStartTime + (RULES_DURATION + PRESTART_COUNTDOWN_SECONDS) * 1000;
+      const introDurationMs = (RULES_DURATION + PRESTART_COUNTDOWN_SECONDS) * 1000;
+      // Skip the introduction only if the closing window is too short for it.
+      const introEnd = committedStartTime + (committedStartTime + introDurationMs < QUIZ_CLOSE_AT ? introDurationMs : 0);
       setNowMs(committedStartTime);
       setIntroEndsAt(introEnd);
-      examDeadlineRef.current = introEnd + TOTAL_DURATION_SEC * 1000;
-      setTimeLeft(TOTAL_DURATION_SEC);
+      examDeadlineRef.current = getExamDeadline(introEnd);
+      setTimeLeft(Math.max(0, Math.ceil((examDeadlineRef.current - introEnd) / 1000)));
       setQuizStarted(true);
       setSubmitted(false);
       setMarks(null);
       setSubmissionReason("manual");
+      answersRef.current = {};
       setAnswers({});
       window.scrollTo({ top: 0, behavior: "smooth" });
     } finally {
@@ -757,7 +618,11 @@ const questions = useMemo(
 
   const handleSubmit = async (reason = "manual") => {
     // React click events may be passed to this handler; only accept a string reason.
-    const finalReason = typeof reason === "string" ? reason : "manual";
+    const requestedReason = typeof reason === "string" ? reason : "manual";
+    const deadline = examDeadlineRef.current;
+    const finalReason = deadline && Date.now() >= deadline
+      ? (deadline === QUIZ_CLOSE_AT ? "window_end" : "time_end")
+      : requestedReason;
     if (isSubmittingRef.current) return;
     isSubmittingRef.current = true;
 
@@ -767,7 +632,11 @@ const questions = useMemo(
     }
     setSubmissionReason(finalReason);
     let score = 0;
-    questions.forEach((q) => { if (isAnswerCorrect(q, answers[q.id])) score += q.points; });
+    const finalAnswers = { ...answersRef.current };
+    questions.filter(q => q.manualReview).forEach(q => {
+      if (finalAnswers[q.id] === undefined) finalAnswers[q.id] = "";
+    });
+    questions.forEach((q) => { if (isAnswerCorrect(q, finalAnswers[q.id])) score += q.points; });
     setMarks(score);
     setSubmitted(true);
     setQuizStarted(false);
@@ -787,7 +656,7 @@ const questions = useMemo(
       designation: userData.designation.trim(),
       department: userData.department.trim(),
       quizTitle,
-      answers,
+      answers: finalAnswers,
       marks: score,
       autoMarks: score,
       gradingVersion: 2,
@@ -1317,7 +1186,7 @@ const questions = useMemo(
 
   };
 
-  if (QUIZ_OVER) {
+  if (QUIZ_OVER && !quizStarted && !submitted) {
 
     return (
 
@@ -1351,7 +1220,7 @@ const questions = useMemo(
 
             >
 
-              Quiz Closed
+              {quizNotYetOpen ? "Quiz Not Started" : "Quiz Closed"}
 
             </h3>
 
@@ -1373,7 +1242,8 @@ const questions = useMemo(
 
             >
 
-              This quiz is currently unavailable. Please contact the administrator.
+              {quizNotYetOpen ? "The assessment will open automatically at 04:30 PM IST. Please keep this page open or return at the scheduled time." : "The assessment window has ended. New attempts are not allowed."}
+              <br />{QUIZ_WINDOW_LABEL}
 
             </p>
 
@@ -1409,7 +1279,7 @@ const questions = useMemo(
 
               style={{
 
-                color: saveError ? "#c62828" : ["manual", "time_end"].includes(submissionReason) ? "#27ae60" : "#c62828",
+                color: saveError ? "#c62828" : ["manual", "time_end", "window_end"].includes(submissionReason) ? "#27ae60" : "#c62828",
 
                 textAlign: "center",
 
@@ -1419,7 +1289,7 @@ const questions = useMemo(
 
             >
 
-              {saveError ? "Assessment Closed – Result Save Pending" : resultSaving ? "Assessment Closed – Saving Result" : submissionReason === "screen_switch" ? "Quiz Submitted – Win + D / Window Switch / Minimize Detected" : submissionReason === "fullscreen_exit" ? "Quiz Submitted – Fullscreen Exit Detected" : submissionReason === "time_end" ? "Quiz Submitted – Time Limit Reached" : "Submission Successful"}
+              {saveError ? "Assessment Closed – Result Save Pending" : resultSaving ? "Assessment Closed – Saving Result" : submissionReason === "screen_switch" ? "Quiz Submitted – Win + D / Window Switch / Minimize Detected" : submissionReason === "fullscreen_exit" ? "Quiz Submitted – Fullscreen Exit Detected" : submissionReason === "window_end" ? "Quiz Submitted – Assessment Window Closed" : submissionReason === "time_end" ? "Quiz Submitted – Time Limit Reached" : "Submission Successful"}
 
             </h3>
 
@@ -1561,7 +1431,7 @@ const questions = useMemo(
             </div>
             <div style={{ marginTop: 32, maxWidth: 400, fontSize: isMobile ? 14 : 17,
               fontWeight: 600, lineHeight: 1.5 }}>
-              Your 35-minute assessment begins when the countdown reaches zero.
+              Your assessment begins when the countdown reaches zero. You have up to {TOTAL_DURATION_MIN} minutes, until 06:00 PM IST at the latest.
             </div>
           </div>
         )}
@@ -1606,7 +1476,7 @@ const questions = useMemo(
             >
               {QUIZ_OVER ? "Assessment is currently unavailable." : "Assessment is available. Please enter your employee details to start."}
               <div style={{ fontSize: 13, fontWeight: 500, marginTop: 4 }}>
-                Available at any time
+                {QUIZ_WINDOW_LABEL}
               </div>
             </div>
 
@@ -1634,8 +1504,8 @@ const questions = useMemo(
 
               </li>
 
-              <li>The assessment is available at any time. Only one attempt per Employee ID is allowed.</li>
-              <li>The assessment will auto-submit 35 minutes after you successfully start it.</li>
+              <li>The assessment is available on {QUIZ_WINDOW_LABEL}. Only one attempt per Employee ID is allowed.</li>
+              <li>You get up to {TOTAL_DURATION_MIN} minutes after the introductory countdown. Your assessment auto-submits when your individual time expires or at 06:00 PM IST, whichever is earlier. Late starters have less time.</li>
 
               <li>On supported browsers, Start Assessment opens fullscreen. Exiting fullscreen, switching tabs, minimizing, or moving to another window will automatically submit the assessment.</li>
               <li>Browsers and operating systems do not permit websites to disable Home, minimize, or app switching. Some mobile browsers cannot enter true fullscreen.</li>
@@ -1847,23 +1717,26 @@ const questions = useMemo(
 
         {questions.map((q) => (
           <div key={q.id}>
-
-
+          {[1, 6, 11].includes(q.id) && (
+            <h3 style={{ color: "#2c3e50", fontSize: isMobile ? 15 : 17, margin: "20px 0 10px" }}>
+              {q.id === 1 ? "Section 1: Multiple Choice Questions" : q.id === 6 ? "Section 2: Technical True/False Questions" : "Section 3: Programming Logic & Engineering Short Answer"}
+            </h3>
+          )}
           <div style={styles.question}>
 
             <p style={styles.qTitle}>
 
               <b>
 
-                {q.sourceQuestion}. {q.q_en} <span>({q.points} {q.points === 1 ? "mark" : "marks"})</span>
-                <span style={{ display: "block", fontSize: 12, color: "#64748b", marginTop: 5 }}>{q.manualReview ? "Written answer" : q.sourceQuestion.startsWith("8.") ? "True / False" : "Multiple choice"}</span>
+                {q.sourceQuestion}. <span style={{ whiteSpace: "pre-line" }}>{q.q_en}</span> <span>({q.points} {q.points === 1 ? "mark" : "marks"})</span>
+                <span style={{ display: "block", fontSize: 12, color: "#64748b", marginTop: 5 }}>{q.manualReview ? "Written answer" : q.type === "truefalse" ? "True / False" : "Multiple choice"}</span>
 
               </b>
 
             </p>
 
             {q.type === "written" ? (
-              <textarea rows={q.points === 5 ? 6 : 2} placeholder="Enter your answer" value={answers[q.id] || ""} onChange={(e) => handleChange(q.id, e.target.value)} style={{ ...styles.input, width: "100%", boxSizing: "border-box", resize: "vertical", userSelect: "text" }} />
+              <textarea rows={q.id === 11 ? 9 : 7} placeholder={q.id === 11 ? "Enter your explanation and ST code or LD representation, if needed" : "Enter your solution / explanation"} value={answers[q.id] || ""} onChange={(e) => handleChange(q.id, e.target.value)} spellCheck={false} style={{ ...styles.input, width: "100%", boxSizing: "border-box", resize: "vertical", userSelect: "text", WebkitUserSelect: "text", fontFamily: q.id === 11 ? "Consolas, monospace" : "inherit", lineHeight: 1.5 }} />
             ) : q.type === "numeric" ? (
 
               <input

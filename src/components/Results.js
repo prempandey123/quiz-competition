@@ -1,2007 +1,287 @@
-import { useState } from "react";
-
+import { useState, useRef } from "react";
 import { db } from "../firebase";
-
-import {
-
-  collection,
-
-  getDocs,
-
-  query,
-
-  where,
-
-  deleteDoc,
-
-  doc,
-
-  writeBatch,
-  runTransaction,
-  serverTimestamp,
-
-} from "firebase/firestore";
-
+import { collection, getDocs, query, where, deleteDoc, doc, writeBatch, runTransaction, serverTimestamp } from "firebase/firestore";
 import * as XLSX from "xlsx";
-
 import { saveAs } from "file-saver";
 
+const ABB_TITLE = "Hero Steels – ABB AC500 PLC & Automation Builder Technical Quiz";
+// Existing login retained for drop-in compatibility. This is not server-side authentication.
+const allowedPasswords = ["admin123", "secret456"];
+const cleanText = (t) => String(t ?? "").replace(/\s+/g, " ").trim();
+const hasAnswer = (v) => v != null && String(v).trim() !== "";
+const questionsOf = (r) => Array.isArray(r.questions) ? r.questions : [];
+const writtenOf = (r) => questionsOf(r).filter(q => q.manualReview);
+const qNumber = q => q.sourceQuestion || q.id;
+const getTotalQuestions = r => questionsOf(r).length || r.totalQuestions || Object.keys(r.answers || {}).length;
+const getAttempted = r => Object.values(r.answers || {}).filter(hasAnswer).length;
+const isStarted = r => r.attemptStatus === "started";
+const isV2 = r => r.gradingVersion === 2;
+const isReviewed = r => r.manualReviewStatus === "completed";
+const canReview = r => isV2(r) && r.attemptStatus === "submitted" && writtenOf(r).length > 0;
+const displayDate = v => v?.toDate ? v.toDate().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) : "N/A";
+const getPassPercent = r => Number.isFinite(Number(r.passingPercent)) && r.passingPercent != null && Number(r.passingPercent) > 0 && Number(r.passingPercent) <= 100 ? Number(r.passingPercent) : 70;
+const optionKey = opt => typeof opt === "string" ? opt : opt.key;
+const optionText = opt => typeof opt === "string" ? opt : `${opt.key}. ${opt.en || ""}`;
+const correct = (q, value) => {
+  if (q.manualReview || !hasAnswer(value)) return false;
+  if (q.type === "numeric") {
+    const n = Number.parseFloat(String(value).replace(/,/g, "").trim());
+    return Number.isFinite(n) && n === q.answerValue;
+  }
+  return value === (q.answerKey ?? q.answer);
+};
+const objectiveMarks = (r) => questionsOf(r).reduce((sum, q) => sum + (!q.manualReview && correct(q, r.answers?.[q.id]) ? Number(q.points || 0) : 0), 0);
+const objectiveMax = r => r.autoMaxMarks ?? questionsOf(r).filter(q => !q.manualReview).reduce((s,q) => s + Number(q.points || 0), 0);
+const writtenMax = r => r.manualReviewMaxMarks ?? writtenOf(r).reduce((s,q) => s + Number(q.points || 0), 0);
+const overallMax = r => r.overallMaxMarks ?? (objectiveMax(r) + writtenMax(r));
+const statusText = r => isStarted(r) ? "Not submitted" : isReviewed(r) ? "Evaluated" : r.manualReviewStatus === "pending" ? "Pending evaluation" : r.manualReviewStatus || "Submitted";
+const formatMarks = r => {
+  if (isStarted(r)) return "Not submitted";
+  if (isV2(r)) return isReviewed(r) ? `${r.marks} / ${overallMax(r)} (${r.passStatus || "Evaluated"})` : `Objective: ${r.autoMarks ?? objectiveMarks(r)} / ${objectiveMax(r)} | Written pending`;
+  if (r.manualReviewStatus === "pending" && r.totalMarks === 0) return `Pending review / ${r.overallMaxMarks || r.manualReviewMaxMarks}`;
+  return `${r.marks ?? "—"} / ${getAttempted(r)} / ${getTotalQuestions(r) || "—"}`;
+};
+const submissionText = r => ({ manual: "Manual submission", time_end: "Individual time ended", window_end: "Quiz window closed", screen_switch: "Window switch / minimize", fullscreen_exit: "Fullscreen exit" }[r.submissionReason] || r.submissionReason || "—");
+const roundMarks = n => Math.round((n + Number.EPSILON) * 1e8) / 1e8;
+
+// Instructor reference ONLY for the ABB quiz, based on the supplied PDF, pages 4–5.
+// Suggested mark allocation (PDF does not prescribe individual point weights).
+const ABB_RUBRIC = {
+  11: [
+    [2, "Correct motor holding circuit in ST or LD. ST example: bMotor := (bMotor OR bStart) AND bStop;"],
+    [1, "Momentary NO Start energizes the motor and the parallel Motor contact seals in the output after Start is released."],
+    [2, "Physical NC Stop is TRUE when healthy; pressing Stop or losing input power / breaking the wire drops the signal and stops the motor in the described control logic."],
+  ],
+  12: [
+    [2, "Centralized: up to 10 S500/S500-eCo I/O modules beside the CPU on the same DIN rail using the internal 3.3 V serial I/O bus."],
+    [2, "Decentralized: remote I/O stations linked via industrial Ethernet using Modbus/TCP or PROFINET and appropriate communication interface / remote bus head."],
+    [1, "Shielded Cat 5e/6 cabling and expansion of up to 10 additional I/O modules per remote node, as described in the supplied answer key."],
+  ],
+  13: [
+    [2, "Star grounding: earthed 0 V rail and PE mounting plate; avoid ground loops."],
+    [2, "Equipotential bonding between cabinets: minimum 16 mm² conductor and impedance ≤ 10% of shield impedance, as stated in the supplied answer key."],
+    [1, "Separate fusing of 24 V DC logic L+/M and field I/O UP/ZP supplies (8 A maximum per terminal unit block per the supplied answer key)."],
+  ],
+};
+const rubricFor = (r,q) => cleanText(r.quizTitle) === ABB_TITLE && q.manualReview ? ABB_RUBRIC[qNumber(q)] : null;
+
+// Pure grading logic shared by the transactional write and verification tests.
+function buildReviewPatch(current, draft) {
+  if (!canReview(current)) throw new Error("This attempt cannot be evaluated.");
+  const manualMarks = {};
+  for (const q of writtenOf(current)) {
+    const max = Number(q.points);
+    const raw = draft[q.id];
+    const n = Number(raw);
+    if (!Number.isFinite(max) || max < 0 || !hasAnswer(raw) || !Number.isFinite(n) || n < 0 || n > max) {
+      throw new Error(`Enter marks between 0 and ${q.points} for Q${qNumber(q)}.`);
+    }
+    if (!hasAnswer(current.answers?.[q.id]) && n !== 0) throw new Error(`Q${qNumber(q)} was not answered; award 0 marks.`);
+    manualMarks[q.id] = n;
+  }
+  const autoMarks = objectiveMarks(current);
+  const writtenMarks = roundMarks(Object.values(manualMarks).reduce((s,n) => s+n, 0));
+  const marks = roundMarks(autoMarks + writtenMarks);
+  const max = Number(overallMax(current));
+  if (!Number.isFinite(max) || max <= 0 || marks > max) throw new Error("Invalid total marks in this record.");
+  const passingPercent = getPassPercent(current);
+  return { autoMarks, manualMarks, writtenMarks, marks, manualReviewStatus: "completed", passStatus: marks >= max * passingPercent / 100 ? "Pass" : "Fail" };
+}
+
 export default function ResultsPCM_Aptitude() {
-
   const [results, setResults] = useState([]);
-
   const [quizTitles, setQuizTitles] = useState([]);
-
   const [selectedQuizTitle, setSelectedQuizTitle] = useState("");
-
   const [loading, setLoading] = useState(false);
-
   const [selectedAnswers, setSelectedAnswers] = useState(null);
-
   const [evaluationMode, setEvaluationMode] = useState(false);
   const [gradeDraft, setGradeDraft] = useState({});
   const [grading, setGrading] = useState(false);
   const [showQuestions, setShowQuestions] = useState(false);
-
+  const [showRubric, setShowRubric] = useState(true);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
-
   const [passwordInput, setPasswordInput] = useState("");
-
   const [passwordError, setPasswordError] = useState("");
-
   const [deletingId, setDeletingId] = useState(null);
-
   const [deletingQuiz, setDeletingQuiz] = useState(false);
-
-  const allowedPasswords = ["admin123", "secret456"];
-
-  const cleanText = (t) => (t || "").replace(/\s+/g, " ").trim();
-
-  const getTotalQuestions = (u) => {
-
-    if (Array.isArray(u.questions) && u.questions.length > 0) return u.questions.length;
-
-    // fallback: max question id from answers (not perfect but OK for very old records)
-
-    const keys = Object.keys(u.answers || {});
-
-    return keys.length ? keys.length : 0;
-
-  };
-
-  const getAttempted = (u) => Object.keys(u.answers || {}).length;
-
-  const formatMarks = (u) => {
-    if (u.gradingVersion === 2) return u.manualReviewStatus === "completed" ? `${u.marks} / ${u.overallMaxMarks} (${u.passStatus})` : `Objective: ${u.autoMarks} / ${u.autoMaxMarks} | Written pending`;
-    if (u.attemptStatus === "started") return "Not submitted";
-    if (u.manualReviewStatus === "pending" && u.totalMarks === 0) return `Pending review / ${u.overallMaxMarks || u.manualReviewMaxMarks}`;
-    return `${u.marks ?? "—"} / ${getAttempted(u)} / ${getTotalQuestions(u) || "—"}`;
-  };
-
-  const openReview = (record, show = true, evaluate = false) => {
-    setEvaluationMode(evaluate);
-    setGradeDraft(record.manualMarks || {});
-    setSelectedAnswers(record);
-    setShowQuestions(show || record.gradingVersion === 2);
-  };
-  const saveReview = async () => {
-    if (!isAuthenticated || grading || selectedAnswers?.gradingVersion !== 2) return;
-    const record = selectedAnswers;
-    const written = record.questions.filter(q => q.manualReview);
-    const manualMarks = {};
-    for (const q of written) {
-      const raw = gradeDraft[q.id];
-      const n = Number(raw);
-      if (raw === undefined || String(raw).trim() === "" || !Number.isFinite(n) || n < 0 || n > q.points) {
-        alert(`Enter marks between 0 and ${q.points} for Q${q.sourceQuestion}.`); return;
-      }
-      manualMarks[q.id] = n;
-    }
-    setGrading(true);
-    try {
-      const patch = await runTransaction(db, async tx => {
-        const ref = doc(db, "quizResults", record.id);
-        const snap = await tx.get(ref);
-        if (!snap.exists() || snap.data().attemptStatus !== "submitted" || snap.data().gradingVersion !== 2) throw new Error("Invalid attempt");
-        const current = snap.data();
-        const autoMarks = current.questions.reduce((sum, q) => sum + (!q.manualReview && current.answers?.[q.id] === q.answerKey ? q.points : 0), 0);
-        const writtenMarks = Object.values(manualMarks).reduce((sum, n) => sum + n, 0);
-        const marks = autoMarks + writtenMarks;
-        const patch = { autoMarks, manualMarks, writtenMarks, marks, manualReviewStatus: "completed", passStatus: marks / current.overallMaxMarks >= 0.7 ? "Pass" : "Fail" };
-        tx.update(ref, {...patch, reviewedAt: serverTimestamp()});
-        return patch;
-      });
-      setResults(prev => prev.map(r => r.id === record.id ? {...r, ...patch} : r));
-      setSelectedAnswers(prev => prev?.id === record.id ? {...prev, ...patch} : prev);
-      alert("Marks saved successfully.");
-    } catch (err) { console.error(err); alert("Unable to save marks. Check Firestore permissions and connection."); }
-    finally { setGrading(false); }
-  };
-
-  // ---------------- LOGIN ----------------
-
-  const handleLogin = async () => {
-
-    if (allowedPasswords.includes(passwordInput.trim())) {
-
-      setIsAuthenticated(true);
-
-      await fetchQuizTitles();
-
-    } else {
-
-      setPasswordError("Invalid password!");
-
-    }
-
-  };
-
-  // ---------------- FETCH QUIZ TITLES ----------------
+  const gradeLock = useRef(false);
 
   const fetchQuizTitles = async () => {
-
     setLoading(true);
-
     try {
-
       const snapshot = await getDocs(collection(db, "quizResults"));
-
-      const titles = new Set();
-
-      snapshot.docs.forEach((d) => {
-
-        const data = d.data();
-
-        if (data.quizTitle) titles.add(cleanText(data.quizTitle));
-
-      });
-
-      setQuizTitles([...titles].sort((a, b) => a.localeCompare(b)));
-
-    } catch (err) {
-
-      console.error("Error fetching titles:", err);
-
-    }
-
-    setLoading(false);
-
+      // Preserve exact stored titles for Firestore equality queries.
+      const titles = [...new Set(snapshot.docs.map(d => d.data().quizTitle).filter(t => typeof t === "string" && t.trim()))].sort((a,b) => a.localeCompare(b));
+      setQuizTitles(titles);
+    } catch (err) { console.error(err); alert("Unable to load quiz titles. Check Firestore permissions and connection."); }
+    finally { setLoading(false); }
   };
-
-  // ---------------- FETCH RESULTS ----------------
-
+  const handleLogin = async () => {
+    if (!allowedPasswords.includes(passwordInput.trim())) { setPasswordError("Invalid password!"); return; }
+    setPasswordInput(""); setPasswordError(""); setIsAuthenticated(true);
+    await fetchQuizTitles();
+  };
   const fetchResultsByTitle = async () => {
-
     if (!selectedQuizTitle) return alert("Please select a quiz title.");
-
-    setLoading(true);
-
+    setLoading(true); setResults([]); setSelectedAnswers(null);
     try {
-
-      const cleanedTitle = cleanText(selectedQuizTitle);
-
-      const qRef = query(
-
-        collection(db, "quizResults"),
-
-        where("quizTitle", "==", cleanedTitle)
-
-      );
-
-      const snapshot = await getDocs(qRef);
-
-      const list = snapshot.docs.map((d) => ({
-
-        id: d.id,
-
-        ...d.data(),
-
-      }));
-
-      list.sort((a, b) => {
-
-        if (!a.submittedAt || !b.submittedAt) return 0;
-
-        return b.submittedAt.seconds - a.submittedAt.seconds;
-
-      });
-
+      const snap = await getDocs(query(collection(db,"quizResults"), where("quizTitle","==",selectedQuizTitle)));
+      const list = snap.docs.map(d => ({ ...d.data(), id: d.id }));
+      list.sort((a,b) => (b.submittedAt?.seconds ?? b.startedAt?.seconds ?? 0) - (a.submittedAt?.seconds ?? a.startedAt?.seconds ?? 0));
       setResults(list);
-
-    } catch (err) {
-
-      console.error("Error:", err);
-
-      alert("Failed to fetch results. Check console.");
-
-    }
-
-    setLoading(false);
-
+    } catch (err) { console.error(err); alert("Failed to fetch results. Check console."); }
+    finally { setLoading(false); }
   };
-
-  // ---------------- EXPORT EXCEL ----------------
+  const openReview = (record, show = true, evaluate = false) => {
+    if (gradeLock.current) return;
+    setEvaluationMode(evaluate && canReview(record));
+    setGradeDraft(Object.fromEntries(writtenOf(record).map(q => [q.id, record.manualMarks?.[q.id] ?? (hasAnswer(record.answers?.[q.id]) ? "" : 0)])));
+    setSelectedAnswers(record); setShowQuestions(show || isV2(record)); setShowRubric(true);
+  };
+  const closeReview = () => { if (!gradeLock.current) setSelectedAnswers(null); };
+  const saveReview = async () => {
+    if (!isAuthenticated || gradeLock.current || !evaluationMode || !selectedAnswers || !canReview(selectedAnswers)) return;
+    const record = selectedAnswers;
+    const draft = { ...gradeDraft };
+    try { buildReviewPatch(record,draft); } catch (err) { alert(err.message); return; }
+    gradeLock.current = true; setGrading(true);
+    try {
+      const patch = await runTransaction(db, async tx => {
+        const ref = doc(db,"quizResults",record.id);
+        const snap = await tx.get(ref);
+        if (!snap.exists()) throw new Error("Result no longer exists.");
+        const current = snap.data();
+        if (JSON.stringify(current.manualMarks || {}) !== JSON.stringify(record.manualMarks || {}) || current.manualReviewStatus !== record.manualReviewStatus) throw new Error("This result was changed by another reviewer. Reload results before saving.");
+        const next = buildReviewPatch(current,draft);
+        tx.update(ref,{...next,reviewedAt:serverTimestamp()});
+        return next;
+      });
+      setResults(prev => prev.map(r => r.id === record.id ? {...r,...patch} : r));
+      setSelectedAnswers(prev => prev?.id === record.id ? {...prev,...patch} : prev);
+      setGradeDraft(patch.manualMarks);
+      alert("Written marks and final result saved successfully.");
+    } catch (err) { console.error(err); alert(`Unable to save marks: ${err.message || "Check Firestore permissions and connection."}`); }
+    finally { gradeLock.current = false; setGrading(false); }
+  };
 
   const exportToExcel = () => {
-
     if (!results.length) return alert("No data to export!");
-
-    const rows = results.map((u) => {
-
-      const attempted = getAttempted(u);
-
-      const total = getTotalQuestions(u);
-
-      return {
-
-        QuizTitle: cleanText(u.quizTitle),
-
-        Name: u.name,
-
-        EmployeeID: u.employeeId || "",
-        Designation: u.designation || "",
-        Department: u.department || "",
-        ...(results.some(x => x.rollNumber) ? { LegacyRollNumber: u.rollNumber || "", LegacyCollege: u.college || "", LegacyBranch: u.branch || "" } : {}),
-
-        Marks: formatMarks(u),
-        ObjectiveMarks: u.autoMarks ?? "",
-        WrittenMarks: u.writtenMarks ?? "",
-        FinalMarks: u.manualReviewStatus === "completed" ? u.marks : "",
-        EvaluationStatus: u.manualReviewStatus === "completed" ? "Evaluated" : u.manualReviewStatus === "pending" ? "Pending evaluation" : u.manualReviewStatus || "",
-        PassFail: u.passStatus || "",
-
-        SubmittedAt: u.submittedAt?.toDate ? u.submittedAt.toDate().toLocaleString() : "N/A",
-
-      };
-
-    });
-
-    const ws = XLSX.utils.json_to_sheet(rows);
-
+    const legacy = results.some(r => r.rollNumber);
+    const isABB = cleanText(selectedQuizTitle) === ABB_TITLE;
+    const rows = results.map(r => ({
+      QuizTitle: cleanText(r.quizTitle), Name: r.name || "", EmployeeID: r.employeeId || "", Designation: r.designation || "", Department: r.department || "",
+      ...(legacy ? {LegacyRollNumber:r.rollNumber || "",LegacyCollege:r.college || "",LegacyBranch:r.branch || ""}:{}),
+      TotalQuestions: isStarted(r) && !getTotalQuestions(r) ? "" : getTotalQuestions(r), Attempted: isStarted(r) ? "" : getAttempted(r),
+      Marks: formatMarks(r), ObjectiveMarks: !isStarted(r) ? r.autoMarks ?? "" : "", ObjectiveMax: !isStarted(r) && isV2(r) ? objectiveMax(r) : "",
+      ...(isABB ? Object.fromEntries([11,12,13].map(id => [`Q${id}Marks`,isReviewed(r) ? r.manualMarks?.[id] ?? "" : ""])) : {}),
+      WrittenMarks: isReviewed(r) ? r.writtenMarks ?? "" : "", WrittenMax: !isStarted(r) && isV2(r) ? writtenMax(r) : "",
+      FinalMarks: isReviewed(r) ? r.marks : (!isV2(r) && !isStarted(r) && r.manualReviewStatus !== "pending" ? r.marks ?? "" : ""),
+      TotalMarks: !isStarted(r) && isV2(r) ? overallMax(r) : r.totalMarks ?? "", Percentage: isReviewed(r) && overallMax(r)>0 ? roundMarks(r.marks/overallMax(r)*100) : "",
+      PassingPercent: isV2(r) ? getPassPercent(r) : "", EvaluationStatus: statusText(r), PassFail: isReviewed(r) || !isV2(r) ? r.passStatus || "" : "",
+      AttemptStatus: r.attemptStatus || "", SubmissionReason: submissionText(r), SubmittedAt: displayDate(r.submittedAt),
+    }));
+    const writtenRows = results.flatMap(r => writtenOf(r).map(q => ({
+      Name:r.name || "",EmployeeID:r.employeeId || "",Department:r.department || "",Question:`Q${qNumber(q)}`,QuestionText:q.q_en || q.q || "",
+      EmployeeAnswer:r.answers?.[q.id] ?? "",AwardedMarks:r.manualMarks?.[q.id] ?? "",MaximumMarks:q.points,EvaluationStatus:statusText(r),
+    })));
     const wb = XLSX.utils.book_new();
-
-    XLSX.utils.book_append_sheet(wb, ws, "Results");
-
-    const buf = XLSX.write(wb, { bookType: "xlsx", type: "array" });
-
-    saveAs(
-
-      new Blob([buf], { type: "application/octet-stream" }),
-
-      `${selectedQuizTitle}_Results.xlsx`
-
-    );
-
-  };
-
-  // ---------------- PRINT SINGLE ----------------
-
-  const handlePrintSingle = (user) => {
-    const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-
-    const win = window.open("", "_blank");
-
-    const date = user.submittedAt?.toDate ? user.submittedAt.toDate().toLocaleString() : "N/A";
-
-    const attempted = getAttempted(user);
-
-    const total = getTotalQuestions(user);
-
-    const hasQuestions = Array.isArray(user.questions) && user.questions.length > 0;
-
-    const questionsHtml = hasQuestions
-
-      ? user.questions
-
-          .map((q) => {
-
-            const chosen = user.answers?.[q.id];
-
-            const isNewFormat =
-
-              Array.isArray(q.options) && typeof q.options?.[0] === "object";
-
-            const correctKey = q.answerKey || null;
-
-            const renderOptText = (opt) => {
-
-              if (typeof opt === "string") return opt; // old
-
-              return `${opt.key}. ${opt.en || ""}`; // new (english only)
-
-            };
-
-            const optKey = (opt) => {
-
-              if (typeof opt === "string") return opt;
-
-              return opt.key;
-
-            };
-
-            const opts = (q.options || [])
-
-              .map((opt) => {
-
-                const key = optKey(opt);
-
-                const isCorrect = isNewFormat ? correctKey === key : q.answer === opt;
-
-                const isChosen = chosen === key;
-
-                return `<li style="margin:6px 0;">
-
-                  ${esc(renderOptText(opt))}
-
-                  ${isCorrect ? " ✅ <b>(Correct)</b>" : ""}
-
-                  ${isChosen ? " <b>(Your Answer)</b>" : ""}
-
-                </li>`;
-
-              })
-
-              .join("");
-
-            const questionText = q.q || q.q_en || "";
-
-            return `
-
-              <div style="border:1px solid #ddd; padding:12px; border-radius:10px; margin:10px 0;">
-
-                <p style="margin:0 0 8px 0;"><b>Q${q.sourceQuestion || q.id}:</b> ${esc(questionText)}</p>
-
-                <ol style="margin:0 0 8px 18px; padding:0;">
-
-                  ${opts}
-
-                </ol>
-
-                <p style="margin:0;"><b>Your Answer:</b> ${esc(chosen || "Not Answered")}</p>
-                ${user.gradingVersion === 2 ? `<p>Marks: ${q.manualReview ? (user.manualMarks?.[q.id] ?? "Pending") : (chosen === q.answerKey ? q.points : 0)} / ${q.points}</p>` : ""}
-
-              </div>
-
-            `;
-
-          })
-
-          .join("")
-
-      : `
-
-        <h3 style="margin-top:16px;">Answers:</h3>
-
-        <ul>
-
-          ${Object.entries(user.answers || {})
-
-            .map(([id, ans]) => `<li><b>Q${id}:</b> ${esc(ans)}</li>`)
-
-            .join("")}
-
-        </ul>
-
-      `;
-
-    win.document.write(`
-
-      <html>
-
-      <head>
-
-        <title>Print Quiz Submission</title>
-
-        <style>
-
-          body { font-family: Arial; padding: 20px; line-height: 1.6; }
-
-          h2 { margin-bottom: 10px; }
-
-          .box { border: 1px solid #ddd; padding: 14px; border-radius: 10px; }
-
-        </style>
-
-      </head>
-
-      <body>
-
-        <h2>Quiz Submission Details</h2>
-
-        <div class="box">
-
-          <p><b>Quiz Title:</b> ${esc(cleanText(user.quizTitle))}</p>
-
-          <p><b>Name:</b> ${esc(user.name || "")}</p>
-
-          <p><b>Designation:</b> ${esc(user.designation || "")}</p>
-          <p><b>Employee ID:</b> ${esc(user.employeeId || "")}</p>
-
-          <p><b>Department:</b> ${esc(user.department || "")}</p>
-          ${user.rollNumber ? `<p><b>Legacy Roll Number:</b> ${esc(user.rollNumber)}</p><p><b>Legacy College:</b> ${esc(user.college || "")}</p><p><b>Legacy Branch:</b> ${esc(user.branch || "")}</p>` : ""}
-
-          <p><b>Marks:</b> ${formatMarks(user)}</p>
-
-          <p><b>Submitted At:</b> ${date}</p>
-
-        </div>
-
-        <h3 style="margin-top:16px;">${hasQuestions ? "Questions & Answers" : ""}</h3>
-
-        ${questionsHtml}
-
-      </body>
-
-      </html>
-
-    `);
-
-    win.document.close();
-
-    win.print();
-
-  };
-
-  // ---------------- DELETE SINGLE ----------------
-
-  const handleDeleteSingle = async (user) => {
-
-    const ok = window.confirm(
-
-      `Delete this result?\n\nName: ${user.name}\nQuiz: ${cleanText(user.quizTitle)}`
-
-    );
-
-    if (!ok) return;
-
-    try {
-
-      setDeletingId(user.id);
-
-      await deleteDoc(doc(db, "quizResults", user.id));
-
-      setResults((prev) => prev.filter((r) => r.id !== user.id));
-
-      if (selectedAnswers?.id === user.id) setSelectedAnswers(null);
-
-    } catch (err) {
-
-      console.error("Delete single error:", err);
-
-      alert("Failed to delete. Check console.");
-
-    } finally {
-
-      setDeletingId(null);
-
+    const ws = XLSX.utils.json_to_sheet(rows);
+    ws["!cols"] = Object.keys(rows[0]).map(k => ({wch:k === "QuizTitle" ? 54 : k === "Marks" ? 38 : k === "Name" || k === "Department" ? 24 : 18}));
+    XLSX.utils.book_append_sheet(wb,ws,"Results");
+    if (writtenRows.length) {
+      const w = XLSX.utils.json_to_sheet(writtenRows);
+      w["!cols"] = [24,16,22,12,65,75,16,16,22].map(wch=>({wch}));
+      XLSX.utils.book_append_sheet(wb,w,"Written Answers");
     }
-
+    const buf = XLSX.write(wb,{bookType:"xlsx",type:"array"});
+    saveAs(new Blob([buf],{type:"application/octet-stream"}),`${cleanText(selectedQuizTitle).replace(/[\\/:*?"<>|]/g,"_")}_Results.xlsx`);
   };
 
-  // ---------------- DELETE QUIZ WISE ----------------
-
+  const handlePrintSingle = r => {
+    const esc = v => String(v ?? "").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+    const win = window.open("","_blank");
+    if (!win) return alert("Please allow pop-ups to print this result.");
+    const qs = questionsOf(r);
+    const qHtml = qs.length ? qs.map(q => {
+      const chosen = r.answers?.[q.id];
+      const options = (q.options || []).map(opt=>`<li>${esc(optionText(opt))}${correct(q,optionKey(opt)) ? " <b>(Correct)</b>" : ""}${chosen === optionKey(opt) ? " <b>(Employee answer)</b>" : ""}</li>`).join("");
+      const awarded = q.manualReview ? r.manualMarks?.[q.id] ?? "Pending" : correct(q,chosen) ? q.points : 0;
+      return `<section><b>Q${esc(qNumber(q))}. ${esc(q.q_en || q.q || "")}</b>${options ? `<ul>${options}</ul>` : ""}<p><b>Employee answer:</b></p><div class="response">${esc(hasAnswer(chosen) ? chosen : "Not Answered")}</div>${isV2(r) ? `<p><b>Marks:</b> ${esc(awarded)} / ${esc(q.points)}</p>` : ""}</section>`;
+    }).join("") : Object.entries(r.answers || {}).map(([k,v])=>`<section>Q${esc(k)}: ${esc(v)}</section>`).join("");
+    win.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Quiz Submission</title><style>body{font-family:Arial,sans-serif;font-size:12px;line-height:1.5;color:#111;padding:16px}h2{margin:0 0 10px}section,.meta{border:1px solid #ccc;border-radius:6px;padding:12px;margin:10px 0}section{break-inside:avoid}p{margin:5px 0}.response{white-space:pre-wrap;overflow-wrap:anywhere;font-family:monospace}section>b{white-space:pre-wrap}@page{size:A4;margin:12mm}</style></head><body><h2>HERO STEELS LIMITED</h2><h3>Quiz Submission Details</h3><div class="meta"><p><b>Quiz:</b> ${esc(r.quizTitle)}</p><p><b>Name:</b> ${esc(r.name)} | <b>Employee ID:</b> ${esc(r.employeeId)}</p><p><b>Designation:</b> ${esc(r.designation)} | <b>Department:</b> ${esc(r.department)}</p>${r.rollNumber ? `<p>Roll No: ${esc(r.rollNumber)} | ${esc(r.college)} | ${esc(r.branch)}</p>` : ""}<p><b>Marks:</b> ${esc(formatMarks(r))}</p>${isV2(r) && !isStarted(r) ? `<p>Objective: ${esc(r.autoMarks ?? objectiveMarks(r))} / ${esc(objectiveMax(r))} | Written: ${esc(isReviewed(r) ? r.writtenMarks : "Pending")} / ${esc(writtenMax(r))} | Total possible: ${esc(overallMax(r))}</p>` : ""}<p><b>Status:</b> ${esc(statusText(r))} | <b>Submitted:</b> ${esc(displayDate(r.submittedAt))}</p><p><b>Submission reason:</b> ${esc(submissionText(r))}</p></div>${qHtml}</body></html>`);
+    win.document.close(); win.focus(); win.print();
+  };
+  const handleDeleteSingle = async r => {
+    if (gradeLock.current || deletingQuiz || deletingId) return;
+    if (!window.confirm(`Delete this result?\n\nName: ${r.name}\nQuiz: ${cleanText(r.quizTitle)}\n\nDeleting an attempt also removes its one-attempt reservation.`)) return;
+    setDeletingId(r.id);
+    try { await deleteDoc(doc(db,"quizResults",r.id)); setResults(prev=>prev.filter(x=>x.id!==r.id)); setSelectedAnswers(prev=>prev?.id===r.id?null:prev); }
+    catch(err){console.error(err);alert("Failed to delete. Check Firestore permissions.");}
+    finally{setDeletingId(null);}
+  };
   const handleDeleteQuizWise = async () => {
-
     if (!selectedQuizTitle) return alert("Select a quiz title first!");
-
-    const ok = window.confirm(
-
-      `⚠️ This will delete ALL results for:\n\n"${cleanText(
-
-        selectedQuizTitle
-
-      )}"\n\nThis action cannot be undone. Continue?`
-
-    );
-
-    if (!ok) return;
-
+    if (gradeLock.current || deletingId || deletingQuiz) return;
+    if (!window.confirm(`Delete ALL results for:\n${cleanText(selectedQuizTitle)}\nThis cannot be undone and removes attempt reservations. Continue?`)) return;
     setDeletingQuiz(true);
-
     try {
-
-      const cleanedTitle = cleanText(selectedQuizTitle);
-
-      const qRef = query(
-
-        collection(db, "quizResults"),
-
-        where("quizTitle", "==", cleanedTitle)
-
-      );
-
-      const snap = await getDocs(qRef);
-
-      if (snap.empty) {
-
-        alert("No results found to delete for this quiz.");
-
-        setDeletingQuiz(false);
-
-        return;
-
-      }
-
-      let batch = writeBatch(db);
-
-      let opCount = 0;
-
-      let totalDeleted = 0;
-
-      for (const d of snap.docs) {
-
-        batch.delete(d.ref);
-
-        opCount += 1;
-
-        totalDeleted += 1;
-
-        if (opCount === 500) {
-
-          await batch.commit();
-
-          batch = writeBatch(db);
-
-          opCount = 0;
-
-        }
-
-      }
-
-      if (opCount > 0) await batch.commit();
-
-      setResults([]);
-
-      setSelectedAnswers(null);
-
-      await fetchQuizTitles();
-
-      alert(`Deleted ${totalDeleted} results for "${cleanedTitle}".`);
-
-    } catch (err) {
-
-      console.error("Delete quiz wise error:", err);
-
-      alert("Failed to delete quiz results. Check console.");
-
-    }
-
-    setDeletingQuiz(false);
-
+      const snap = await getDocs(query(collection(db,"quizResults"),where("quizTitle","==",selectedQuizTitle)));
+      for(let i=0;i<snap.docs.length;i+=500){const batch=writeBatch(db);snap.docs.slice(i,i+500).forEach(d=>batch.delete(d.ref));await batch.commit();}
+      setResults([]);setSelectedAnswers(null);setSelectedQuizTitle("");await fetchQuizTitles();alert(`Deleted ${snap.docs.length} results.`);
+    } catch(err){console.error(err);alert("Delete failed or was partially completed. Reload results before retrying.");}
+    finally{setDeletingQuiz(false);}
   };
 
-  // ---------------- UI ----------------
-
-  if (!isAuthenticated)
-
-    return (
-
-      <div style={styles.loginContainer}>
-
-        <div style={styles.loginCard}>
-
-          <div style={styles.brandRow}>
-
-            <div style={styles.brandLogo}>QZ</div>
-
-            <div>
-
-              <h2 style={{ margin: 0 }}>Admin Login</h2>
-
-              <p style={styles.subText}>Secure access for the results dashboard</p>
-
-            </div>
-
-          </div>
-
-          <input
-
-            type="password"
-
-            placeholder="Enter password"
-
-            value={passwordInput}
-
-            onChange={(e) => {
-
-              setPasswordInput(e.target.value);
-
-              setPasswordError("");
-
-            }}
-
-            style={styles.passwordInput}
-
-          />
-
-          <button onClick={handleLogin} style={styles.primaryBtn}>
-
-            Login
-
-          </button>
-
-          {passwordError && <p style={styles.errorText}>{passwordError}</p>}
-
-        </div>
-
-      </div>
-
-    );
-
-  return (
-
-    <div style={styles.page}>
-
-      <div style={styles.topBar}>
-
-        <div>
-
-          <div style={styles.titleRow}>
-
-            <h1 style={styles.pageTitle}>📊 Results Dashboard (Employee Training Assessment)</h1>
-
-            <span style={styles.badge}>
-
-              {selectedQuizTitle ? cleanText(selectedQuizTitle) : "No Quiz Selected"}
-
-            </span>
-
-          </div>
-
-          <p style={styles.subText2}>
-
-            Load results, view answers, print, export, and delete securely.
-
-          </p>
-
-        </div>
-
-        <div style={styles.actionsRight}>
-
-          <button
-
-            style={{
-
-              ...styles.dangerBtn,
-
-              opacity: deletingQuiz || loading ? 0.6 : 1,
-
-              cursor: deletingQuiz || loading ? "not-allowed" : "pointer",
-
-            }}
-
-            onClick={handleDeleteQuizWise}
-
-            disabled={deletingQuiz || loading}
-
-            title="Delete all results for selected quiz"
-
-          >
-
-            {deletingQuiz ? "Deleting..." : "🗑 Delete Quiz Results"}
-
-          </button>
-
-        </div>
-
-      </div>
-
-      <div style={styles.card}>
-
-        {/* QUIZ SELECTOR */}
-
-        <div style={styles.filters}>
-
-          <div style={styles.selectWrap}>
-
-            <span style={styles.label}>Quiz Title</span>
-
-            <select
-
-              value={selectedQuizTitle}
-
-              onChange={(e) => setSelectedQuizTitle(e.target.value)}
-
-              style={styles.dropdown}
-
-            >
-
-              <option value="">-- Select Quiz Title --</option>
-
-              {quizTitles.map((title) => (
-
-                <option key={title} value={title}>
-
-                  {cleanText(title)}
-
-                </option>
-
-              ))}
-
-            </select>
-
-          </div>
-
-          <button
-
-            style={{
-
-              ...styles.primaryBtn,
-
-              opacity: loading ? 0.6 : 1,
-
-              cursor: loading ? "not-allowed" : "pointer",
-
-            }}
-
-            onClick={fetchResultsByTitle}
-
-            disabled={loading}
-
-          >
-
-            {loading ? "Loading..." : "Load Results"}
-
-          </button>
-
-          <button
-
-            style={{
-
-              ...styles.secondaryBtn,
-
-              opacity: results.length === 0 ? 0.5 : 1,
-
-              cursor: results.length === 0 ? "not-allowed" : "pointer",
-
-            }}
-
-            onClick={exportToExcel}
-
-            disabled={results.length === 0}
-
-          >
-
-            ⬇ Export Excel
-
-          </button>
-
-        </div>
-
-        {/* CONTENT */}
-
-        {loading ? (
-
-          <p style={styles.infoText}>Loading...</p>
-
-        ) : results.length === 0 ? (
-
-          <div style={styles.emptyState}>
-
-            <div style={styles.emptyIcon}>📄</div>
-
-            <h3 style={{ margin: "6px 0" }}>No results found</h3>
-
-            <p style={styles.muted}>
-
-              Select a quiz title and click <b>Load Results</b>.
-
-            </p>
-
-          </div>
-
-        ) : (
-
-          <div style={styles.tableWrap}>
-
-            <table style={styles.table}>
-
-              <thead>
-
-                <tr>
-
-                  <th style={styles.th}>Name</th>
-
-                  <th style={styles.th}>Employee ID</th>
-
-                  <th style={styles.th}>Designation</th>
-                  <th style={styles.th}>Department</th>
-
-                  <th style={styles.th}>Marks</th>
-
-                  <th style={styles.th}>Submitted At</th>
-
-                  <th style={styles.th}>Actions</th>
-
-                </tr>
-
-              </thead>
-
-              <tbody>
-
-                {results.map((r) => {
-
-                  const attempted = getAttempted(r);
-
-                  const total = getTotalQuestions(r);
-
-                  return (
-
-                    <tr key={r.id} style={styles.tr}>
-
-                      <td style={styles.tdStrong}>
-
-                        <div style={styles.nameCell}>
-
-                          <div style={styles.avatar}>
-
-                            {(r.name || "U").trim().charAt(0).toUpperCase()}
-
-                          </div>
-
-                          <div>
-
-                            <div style={styles.nameText}>{r.name}</div>
-
-                            <div style={styles.smallText}>{cleanText(r.quizTitle)}</div>
-
-                          </div>
-
-                        </div>
-
-                      </td>
-
-                      <td style={styles.td}>{r.employeeId || "—"}</td>
-
-                      <td style={styles.td}>{r.designation || "—"}</td>
-                      <td style={styles.td}>{r.department || "—"}</td>
-
-                      <td style={styles.td}>
-
-                        <span style={styles.marksPill}>
-
-                          {formatMarks(r)}
-
-                        </span>
-
-                      </td>
-
-                      <td style={styles.td}>
-
-                        {r.submittedAt?.toDate ? r.submittedAt.toDate().toLocaleString() : "N/A"}
-
-                      </td>
-
-                      <td style={styles.td}>
-
-                        <div style={styles.btnRow}>
-
-                          <button
-
-                            style={styles.viewBtn}
-
-                            onClick={() => {
-
-                              openReview(r, false);
-
-                            }}
-
-                          >
-
-                            View
-
-                          </button>
-
-                          {r.gradingVersion === 2 && r.attemptStatus === "submitted" && (
-                            <button style={r.manualReviewStatus === "completed" ? styles.evaluatedBtn : styles.evaluateBtn} onClick={() => openReview(r, true, true)} title={r.manualReviewStatus === "completed" ? "Evaluation saved. Click to review or edit marks." : "Evaluate written answers"}>
-                              {r.manualReviewStatus === "completed" ? "✓ Evaluated" : "Evaluate"}
-                            </button>
-                          )}
-
-                          <button
-
-                            style={styles.questionsBtn}
-
-                            onClick={() => {
-
-                              openReview(r);
-
-                            }}
-
-                          >
-
-                            ❓ Questions
-
-                          </button>
-
-                          <button style={styles.printBtn} onClick={() => handlePrintSingle(r)}>
-
-                            🖨 Print
-
-                          </button>
-
-                          <button
-
-                            style={{
-
-                              ...styles.deleteBtn,
-
-                              opacity: deletingId === r.id ? 0.6 : 1,
-
-                              cursor: deletingId === r.id ? "not-allowed" : "pointer",
-
-                            }}
-
-                            onClick={() => handleDeleteSingle(r)}
-
-                            disabled={deletingId === r.id}
-
-                          >
-
-                            {deletingId === r.id ? "Deleting..." : "🗑 Delete"}
-
-                          </button>
-
-                        </div>
-
-                      </td>
-
-                    </tr>
-
-                  );
-
-                })}
-
-              </tbody>
-
-            </table>
-
-          </div>
-
-        )}
-
-        {/* MODAL */}
-
-        {selectedAnswers && (
-
-          <div style={styles.modalOverlay} onClick={() => setSelectedAnswers(null)}>
-
-            <div role="dialog" aria-modal="true" aria-label={evaluationMode ? "Evaluate written answers" : "User answers"} style={styles.modal} onClick={(e) => e.stopPropagation()}>
-
-              <div style={styles.modalHeader}>
-
-                <div>
-
-                  <h2 style={{ margin: 0 }}>
-
-                    {evaluationMode ? "Evaluate Written Answers" : showQuestions ? "Questions & Answers" : "User Answers"}
-
-                  </h2>
-
-                  <p style={styles.muted}>
-
-                    {selectedAnswers.name} • {selectedAnswers.employeeId || "—"} • {selectedAnswers.designation || "—"} •{" "}
-
-                    {selectedAnswers.department || "—"}
-
-                  </p>
-
-                </div>
-
-                <button style={styles.xBtn} onClick={() => setSelectedAnswers(null)}>
-
-                  ✕
-
-                </button>
-
-              </div>
-
-              <div style={styles.modalBody}>
-
-                <div style={styles.metaGrid}>
-
-                  <div style={styles.metaCard}>
-
-                    <div style={styles.metaLabel}>Designation</div>
-
-                    <div style={styles.metaValue}>{selectedAnswers.designation || "—"}</div>
-
-                  </div>
-
-                  <div style={styles.metaCard}>
-
-                    <div style={styles.metaLabel}>Department</div>
-
-                    <div style={styles.metaValue}>{selectedAnswers.department || "—"}</div>
-
-                  </div>
-
-                  <div style={styles.metaCard}>
-
-                    <div style={styles.metaLabel}>Employee ID</div>
-                    <div style={styles.metaValue}>{selectedAnswers.employeeId || "—"}</div>
-                  </div>
-                  <div style={styles.metaCard}>
-                    <div style={styles.metaLabel}>Marks</div>
-
-                    <div style={styles.metaValue}>
-
-                      {formatMarks(selectedAnswers)}
-
-                    </div>
-
-                  </div>
-
-                </div>
-
-                {evaluationMode && (
-                  <div style={styles.reviewSummary}>
-                    <div><div style={styles.metaLabel}>Objective marks · auto calculated</div><strong style={styles.score}>{selectedAnswers.autoMarks} / {selectedAnswers.autoMaxMarks}</strong></div>
-                    <div><div style={styles.metaLabel}>Written marks · saved</div><strong style={styles.score}>{selectedAnswers.writtenMarks ?? "—"} / {selectedAnswers.manualReviewMaxMarks ?? (selectedAnswers.overallMaxMarks - selectedAnswers.autoMaxMarks)}</strong></div>
-                    <div><div style={styles.metaLabel}>Evaluation status</div><strong style={{color: selectedAnswers.manualReviewStatus === "completed" ? "#86efac" : "#fcd34d"}}>{selectedAnswers.manualReviewStatus === "completed" ? "Evaluated" : "Pending evaluation"}</strong></div>
-                  </div>
-                )}
-                {selectedAnswers.rollNumber && <p style={styles.muted}>Legacy record: {selectedAnswers.rollNumber} • {selectedAnswers.college || "—"} • {selectedAnswers.branch || "—"}</p>}
-                {!showQuestions && (
-
-                  <div style={styles.answersBox}>
-
-                    <h3 style={{ marginTop: 0 }}>Answers</h3>
-
-                    <ul style={styles.answerList}>
-
-                      {Object.entries(selectedAnswers.answers || {}).map(([q, ans]) => (
-
-                        <li key={q} style={styles.answerItem}>
-
-                          <span style={styles.qBadge}>Q{q}</span>
-
-                          <span>{ans}</span>
-
-                        </li>
-
-                      ))}
-
-                    </ul>
-
-                  </div>
-
-                )}
-
-                {showQuestions && (
-
-                  <div style={{ ...styles.answersBox, marginTop: "0px" }}>
-
-                    <h3 style={{ marginTop: 0 }}>{evaluationMode ? "Written responses" : "Questions & Answers"}</h3>
-                    {evaluationMode && <p style={{...styles.muted, marginBottom: 16}}>Review each employee response and enter the awarded marks. Objective marks are calculated automatically.</p>}
-
-                    {Array.isArray(selectedAnswers.questions) ? (
-
-                      selectedAnswers.questions.filter(q => !evaluationMode || q.manualReview).map((q) => {
-
-                        const chosen = selectedAnswers.answers?.[q.id];
-
-                        const isNewFormat =
-
-                          Array.isArray(q.options) && typeof q.options?.[0] === "object";
-
-                        const correctKey = q.answerKey || null;
-
-                        const renderOptText = (opt) => {
-
-                          if (typeof opt === "string") return opt;
-
-                          return `${opt.key}. ${opt.en || ""}`;
-
-                        };
-
-                        const optKey = (opt) => {
-
-                          if (typeof opt === "string") return opt;
-
-                          return opt.key;
-
-                        };
-
-                        const questionText = q.q || q.q_en || "";
-
-                        return (
-
-                          <div key={q.id} style={styles.qBlock}>
-
-                            <div style={styles.qLine}>
-
-                              <span style={styles.qBadge}>Q{q.sourceQuestion || q.id}</span>
-
-                              <span style={{ fontWeight: 700, lineHeight: 1.6, flex: 1 }}>{questionText}</span>
-                              {q.manualReview && <span style={styles.pointBadge}>{q.points} mark{q.points !== 1 ? "s" : ""}</span>}
-
-                            </div>
-
-                            <div style={{ marginTop: 8 }}>
-
-                              {(q.options || []).map((opt) => {
-
-                                const key = optKey(opt);
-
-                                const isChosen = chosen === key;
-
-                                const isCorrect = isNewFormat
-
-                                  ? correctKey === key
-
-                                  : q.answer === opt;
-
-                                return (
-
-                                  <div
-
-                                    key={key}
-
-                                    style={{
-
-                                      ...styles.optLine,
-
-                                      ...(isCorrect ? styles.optCorrect : {}),
-
-                                      ...(isChosen ? styles.optChosen : {}),
-
-                                    }}
-
-                                  >
-
-                                    {renderOptText(opt)}
-
-                                    {isCorrect ? " ✅" : ""}
-
-                                    {isChosen ? " (Your answer)" : ""}
-
-                                  </div>
-
-                                );
-
-                              })}
-
-                            </div>
-
-                            <div style={styles.answerMeta}>
-
-                              <div style={styles.responseLabel}>Employee Answer</div><div style={styles.responseText}>{chosen || "Not Answered"}</div>
-                              {selectedAnswers.gradingVersion === 2 && (q.manualReview ? <div style={styles.markRow}><label style={styles.markLabel}>Award marks <input type="number" min="0" max={q.points} step="any" disabled={grading} value={gradeDraft[q.id] ?? ""} onChange={e => setGradeDraft(prev => ({...prev, [q.id]: e.target.value}))} style={styles.markInput} /> <span style={styles.muted}>/ {q.points}</span></label></div> : <div>Auto marks: {chosen === q.answerKey ? q.points : 0} / {q.points}</div>)}
-
-                            </div>
-
-                          </div>
-
-                        );
-
-                      })
-
-                    ) : (
-
-                      <p style={styles.muted}>Questions are not available for this attempt.</p>
-
-                    )}
-
-                  </div>
-
-                )}
-
-              </div>
-                <div style={styles.modalFooter}>
-                  {selectedAnswers.gradingVersion === 2 && selectedAnswers.attemptStatus === "submitted" && <button style={styles.saveReviewBtn} disabled={grading} onClick={saveReview}>{grading ? "Saving..." : "Save Written Marks & Final Result"}</button>}
-
-                  {!evaluationMode && <button style={styles.secondaryBtn} onClick={() => setShowQuestions((s) => !s)}>
-
-                    {showQuestions ? "Hide Questions" : "Show Questions"}
-
-                  </button>}
-
-                  <button style={styles.printBtn} onClick={() => handlePrintSingle(selectedAnswers)}>
-
-                    🖨 Print
-
-                  </button>
-
-                  <button
-
-                    style={{
-
-                      ...styles.deleteBtn,
-
-                      opacity: deletingId === selectedAnswers.id ? 0.6 : 1,
-
-                      cursor: deletingId === selectedAnswers.id ? "not-allowed" : "pointer",
-
-                    }}
-
-                    onClick={() => handleDeleteSingle(selectedAnswers)}
-
-                    disabled={deletingId === selectedAnswers.id}
-
-                  >
-
-                    {deletingId === selectedAnswers.id ? "Deleting..." : "🗑 Delete Result"}
-
-                  </button>
-
-                  <button style={styles.secondaryBtn} onClick={() => setSelectedAnswers(null)}>
-
-                    Close
-
-                  </button>
-
-                </div>
-
-            </div>
-
-          </div>
-
-        )}
-
-      </div>
-
-      <div style={styles.footerNote}>
-
-        Tip: Quiz-wise delete is powerful — use it only when necessary.
-
-      </div>
-
+  if (!isAuthenticated) return <div style={styles.loginContainer}><form style={styles.loginCard} onSubmit={e=>{e.preventDefault();handleLogin();}}><h2 style={{margin:0}}>Admin Login</h2><p style={styles.muted}>Results dashboard access</p><input type="password" placeholder="Enter password" value={passwordInput} onChange={e=>{setPasswordInput(e.target.value);setPasswordError("");}} style={styles.input} /><button style={styles.primaryBtn} type="submit">Login</button>{passwordError && <p style={{color:"#fecaca"}}>{passwordError}</p>}</form></div>;
+  const busy = loading || deletingQuiz || Boolean(deletingId) || grading;
+  const selectedIsABB = cleanText(selectedQuizTitle) === ABB_TITLE;
+  return <div style={styles.page}>
+    <div style={styles.topBar}><div><h1 style={{margin:0,fontSize:26}}>📊 Results Dashboard (Employee Training Assessment)</h1><p style={styles.muted}>{selectedQuizTitle ? cleanText(selectedQuizTitle) : "No Quiz Selected"}</p></div><button style={styles.dangerBtn} disabled={busy || !selectedQuizTitle} onClick={handleDeleteQuizWise}>{deletingQuiz?"Deleting...":"🗑 Delete Quiz Results"}</button></div>
+    <div style={styles.card}>
+      <div style={styles.filters}><label style={styles.filterLabel}>Quiz Title<select style={styles.dropdown} disabled={busy} value={selectedQuizTitle} onChange={e=>{setSelectedQuizTitle(e.target.value);setResults([]);setSelectedAnswers(null);}}><option value="">-- Select Quiz Title --</option>{quizTitles.map(t=><option key={t} value={t}>{cleanText(t)}</option>)}</select></label><button style={styles.primaryBtn} disabled={busy || !selectedQuizTitle} onClick={fetchResultsByTitle}>{loading?"Loading...":"Load Results"}</button><button style={styles.secondaryBtn} disabled={busy || !results.length} onClick={exportToExcel}>⬇ Export Excel</button></div>
+      {selectedIsABB && <div style={styles.banner}>ABB PLC • 13 questions • Objective: 15 marks • Written Q11–13: 15 marks • Total: 30 marks • Passing: 21/30</div>}
+      {!!results.length && <div style={styles.metaGrid}>{[["Total attempts",results.length],["Submitted",results.filter(r=>!isStarted(r)).length],["Pending evaluation",results.filter(r=>canReview(r)&&!isReviewed(r)).length],["Evaluated",results.filter(isReviewed).length]].map(([label,value])=><div style={styles.metaCard} key={label}><div style={styles.muted}>{label}</div><strong style={{fontSize:23}}>{value}</strong></div>)}</div>}
+      {loading ? <p>Loading...</p> : !results.length ? <div style={styles.emptyState}><h3>No results found</h3><p style={styles.muted}>Select a quiz title and click Load Results.</p></div> : <div style={{overflowX:"auto"}}><table style={styles.table}><thead><tr>{["Name","Employee ID","Designation","Department","Marks","Status","Submitted At (IST)","Actions"].map(h=><th key={h} style={styles.th}>{h}</th>)}</tr></thead><tbody>{results.map(r=><tr key={r.id}>
+        <td style={styles.td}><strong>{r.name}</strong></td><td style={styles.td}>{r.employeeId || "—"}</td><td style={styles.td}>{r.designation || "—"}</td><td style={styles.td}>{r.department || "—"}</td><td style={styles.td}><span style={styles.marksPill}>{formatMarks(r)}</span></td><td style={styles.td}>{statusText(r)}</td><td style={styles.td}>{displayDate(r.submittedAt)}</td>
+        <td style={styles.td}><div style={styles.btnRow}><button style={styles.secondaryBtn} disabled={busy} onClick={()=>openReview(r,false)}>View</button>{canReview(r)&&<button style={isReviewed(r)?styles.evaluatedBtn:styles.evaluateBtn} disabled={busy} onClick={()=>openReview(r,true,true)}>{isReviewed(r)?"✓ Evaluated":"Evaluate"}</button>}<button style={styles.questionsBtn} disabled={busy} onClick={()=>openReview(r)}>❓ Questions</button><button style={styles.secondaryBtn} disabled={busy} onClick={()=>handlePrintSingle(r)}>🖨 Print</button><button style={styles.dangerBtn} disabled={busy} onClick={()=>handleDeleteSingle(r)}>{deletingId===r.id?"Deleting...":"Delete"}</button></div></td></tr>)}</tbody></table></div>}
     </div>
-
-  );
-
+    {selectedAnswers && <div style={styles.modalOverlay} onClick={closeReview}><div role="dialog" aria-modal="true" aria-label={evaluationMode?"Evaluate written answers":"User answers"} style={styles.modal} onClick={e=>e.stopPropagation()}>
+      <div style={styles.modalHeader}><div><h2 style={{margin:0}}>{evaluationMode?"Evaluate Written Answers":showQuestions?"Questions & Answers":"User Answers"}</h2><p style={styles.muted}>{selectedAnswers.name} • {selectedAnswers.employeeId || "—"} • {selectedAnswers.designation || "—"} • {selectedAnswers.department || "—"}</p></div><button style={styles.secondaryBtn} disabled={grading} onClick={closeReview}>✕</button></div>
+      <div style={styles.modalBody}>
+        <div style={styles.metaGrid}>{[["Employee ID",selectedAnswers.employeeId],["Designation",selectedAnswers.designation],["Department",selectedAnswers.department],["Marks",formatMarks(selectedAnswers)],["Attempted",isStarted(selectedAnswers)?"—":`${getAttempted(selectedAnswers)} / ${getTotalQuestions(selectedAnswers)}`],["Submission reason",submissionText(selectedAnswers)]].map(([label,value])=><div key={label} style={styles.metaCard}><div style={styles.muted}>{label}</div><strong>{value || "—"}</strong></div>)}</div>
+        {isV2(selectedAnswers)&&!isStarted(selectedAnswers)&&<div style={styles.reviewSummary}><div><div style={styles.muted}>Objective marks (auto)</div><strong style={styles.score}>{selectedAnswers.autoMarks ?? objectiveMarks(selectedAnswers)} / {objectiveMax(selectedAnswers)}</strong></div><div><div style={styles.muted}>{evaluationMode?"Written marks (draft)":"Written marks"}</div><strong style={styles.score}>{evaluationMode?roundMarks(writtenOf(selectedAnswers).reduce((s,q)=>s+(Number.isFinite(Number(gradeDraft[q.id]))?Number(gradeDraft[q.id]):0),0)):selectedAnswers.writtenMarks ?? "Pending"} / {writtenMax(selectedAnswers)}</strong></div><div><div style={styles.muted}>Final result (saved)</div><strong style={styles.score}>{isReviewed(selectedAnswers)?`${selectedAnswers.marks} / ${overallMax(selectedAnswers)} • ${selectedAnswers.passStatus}`:"Pending"}</strong></div></div>}
+        {evaluationMode&&<div style={styles.banner}>Award marks for each written response. Blank responses receive 0. Review and save to calculate the final result.{cleanText(selectedAnswers.quizTitle)===ABB_TITLE&&<label style={{display:"block",marginTop:8}}><input type="checkbox" checked={showRubric} onChange={e=>setShowRubric(e.target.checked)}/> Show PDF reference answers and suggested marking guide</label>}</div>}
+        {selectedAnswers.rollNumber&&<p style={styles.muted}>Legacy record: {selectedAnswers.rollNumber} • {selectedAnswers.college || "—"} • {selectedAnswers.branch || "—"}</p>}
+        {!showQuestions ? <div>{Object.entries(selectedAnswers.answers||{}).map(([id,ans])=><div style={styles.qBlock} key={id}><strong>Q{id}</strong><div style={styles.responseText}>{hasAnswer(ans)?String(ans):"Not Answered"}</div></div>)}</div> : questionsOf(selectedAnswers).length ? questionsOf(selectedAnswers).filter(q=>!evaluationMode||q.manualReview).map(q=>{
+          const chosen=selectedAnswers.answers?.[q.id];const guide=rubricFor(selectedAnswers,q);
+          return <div key={q.id} style={styles.qBlock}><div style={styles.qLine}><span style={styles.qBadge}>Q{qNumber(q)}</span><strong style={{whiteSpace:"pre-wrap",flex:1}}>{q.q_en || q.q || ""}</strong>{q.points!=null&&<span style={styles.pointBadge}>{q.points} mark(s)</span>}</div>
+            {(q.options||[]).map(opt=>{const key=optionKey(opt);return <div key={key} style={{...styles.optLine,...(correct(q,key)?styles.optCorrect:{}),...(chosen===key?styles.optChosen:{})}}>{optionText(opt)}{correct(q,key)?" ✓ Correct":""}{chosen===key?" (Employee answer)":""}</div>;})}
+            <div style={styles.responseLabel}>Employee Answer</div><div style={styles.responseText}>{hasAnswer(chosen)?String(chosen):"Not Answered"}</div>
+            {evaluationMode&&showRubric&&guide&&<div style={styles.rubric}><strong>Reference answer / suggested marking guide (PDF pp. 4–5)</strong>{guide.map(([marks,detail],i)=><p key={i} style={{margin:"7px 0"}}>{marks} mark(s) — {detail}</p>)}<small>Accept equivalent technically correct explanations; this is an assessment reference, not a cabinet installation specification.</small></div>}
+            {isV2(selectedAnswers)&&<div style={styles.markRow}>{q.manualReview?(evaluationMode?<label style={styles.markLabel}>Award marks <input style={styles.markInput} aria-label={`Marks for Q${qNumber(q)}`} type="number" min="0" max={q.points} step="any" value={gradeDraft[q.id]??""} disabled={grading||!hasAnswer(chosen)} onChange={e=>setGradeDraft(prev=>({...prev,[q.id]:e.target.value}))}/> / {q.points}</label>:<span>Written marks: {selectedAnswers.manualMarks?.[q.id] ?? "Pending"} / {q.points}</span>):<span>Auto marks: {correct(q,chosen)?q.points:0} / {q.points}</span>}</div>}
+          </div>;
+        }):<p style={styles.muted}>Questions are not available for this attempt.</p>}
+      </div>
+      <div style={styles.modalFooter}>{evaluationMode&&canReview(selectedAnswers)&&<button style={styles.evaluateBtn} disabled={grading} onClick={saveReview}>{grading?"Saving...":"Save Written Marks & Final Result"}</button>}{!evaluationMode&&canReview(selectedAnswers)&&<button style={styles.evaluateBtn} disabled={grading} onClick={()=>openReview(selectedAnswers,true,true)}>Evaluate Written Answers</button>}{!evaluationMode&&<button style={styles.secondaryBtn} onClick={()=>setShowQuestions(v=>!v)}>{showQuestions?"Hide Questions":"Show Questions"}</button>}<button style={styles.secondaryBtn} disabled={grading} onClick={()=>handlePrintSingle(selectedAnswers)}>🖨 Print</button><button style={styles.dangerBtn} disabled={busy} onClick={()=>handleDeleteSingle(selectedAnswers)}>Delete Result</button><button style={styles.secondaryBtn} disabled={grading} onClick={closeReview}>Close</button></div>
+    </div></div>}
+    <div style={styles.footerNote}>Tip: Quiz-wise delete is powerful — use it only when necessary.</div>
+  </div>;
 }
 
-// -------------------- STYLES (same look & feel) ------------------------
-
-const styles = {
-  evaluatedBtn: { padding: "8px 12px", borderRadius: 10, border: "1px solid #86efac", background: "#dcfce7", color: "#166534", cursor: "pointer", fontWeight: 800 },
-  evaluateBtn: { padding: "8px 12px", borderRadius: 10, border: "1px solid #34d399", background: "#047857", color: "#fff", cursor: "pointer", fontWeight: 800 },
-  saveReviewBtn: { padding: "12px 18px", borderRadius: 10, border: "1px solid #34d399", background: "#047857", color: "#fff", cursor: "pointer", fontWeight: 800 },
-  reviewSummary: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 18, background: "#162c3b", border: "1px solid #31516a", borderRadius: 14, padding: 20, marginBottom: 20 },
-  score: { display: "block", fontSize: 25, marginTop: 6, fontVariantNumeric: "tabular-nums" },
-  pointBadge: { flexShrink: 0, padding: "4px 9px", background: "#293b50", color: "#dbeafe", borderRadius: 7, fontSize: 12, fontWeight: 700 },
-  responseLabel: { fontSize: 11, textTransform: "uppercase", letterSpacing: 1, color: "#93c5fd", fontWeight: 800, marginBottom: 8 },
-  responseText: { whiteSpace: "pre-wrap", overflowWrap: "anywhere", lineHeight: 1.7, color: "#f1f5f9" },
-  markRow: { display: "flex", justifyContent: "flex-end", borderTop: "1px solid #334155", paddingTop: 14, marginTop: 14 },
-  markLabel: { display: "flex", alignItems: "center", gap: 10, fontWeight: 700 },
-  markInput: { width: 86, padding: "10px 12px", borderRadius: 8, border: "1px solid #60a5fa", background: "#0f172a", color: "#fff", fontSize: 17, fontWeight: 700 },
-
-  loginContainer: {
-
-    minHeight: "100vh",
-
-    background:
-
-      "radial-gradient(circle at 10% 10%, #0f172a 0%, #111827 35%, #0b1220 100%)",
-
-    display: "flex",
-
-    alignItems: "center",
-
-    justifyContent: "center",
-
-    padding: "24px",
-
-    color: "#e5e7eb",
-
-  },
-
-  loginCard: {
-
-    width: "min(520px, 100%)",
-
-    background: "rgba(255,255,255,0.06)",
-
-    border: "1px solid rgba(255,255,255,0.10)",
-
-    borderRadius: "18px",
-
-    padding: "18px",
-
-    boxShadow: "0 20px 60px rgba(0,0,0,0.35)",
-
-    backdropFilter: "blur(10px)",
-
-  },
-
-  brandRow: { display: "flex", alignItems: "center", gap: "12px", marginBottom: "12px" },
-
-  brandLogo: {
-
-    width: "44px",
-
-    height: "44px",
-
-    borderRadius: "14px",
-
-    display: "grid",
-
-    placeItems: "center",
-
-    fontWeight: 900,
-
-    color: "#fff",
-
-    background: "linear-gradient(135deg, rgba(16,185,129,0.9), rgba(59,130,246,0.8))",
-
-    border: "1px solid rgba(255,255,255,0.20)",
-
-  },
-
-  subText: { margin: "4px 0 0 0", color: "rgba(229,231,235,0.75)", fontSize: "13px" },
-
-  passwordInput: {
-
-    width: "100%",
-
-    padding: "12px 12px",
-
-    borderRadius: "12px",
-
-    border: "1px solid rgba(255,255,255,0.12)",
-
-    outline: "none",
-
-    background: "rgba(17,24,39,0.55)",
-
-    color: "#e5e7eb",
-
-    marginTop: "10px",
-
-    marginBottom: "10px",
-
-  },
-
-  errorText: { color: "#fecaca", marginTop: "10px", fontWeight: 800 },
-
-  page: {
-
-    minHeight: "100vh",
-
-    background:
-
-      "radial-gradient(circle at 10% 10%, #0f172a 0%, #111827 35%, #0b1220 100%)",
-
-    padding: "26px",
-
-    color: "#e5e7eb",
-
-  },
-
-  topBar: {
-
-    maxWidth: "1250px",
-
-    margin: "0 auto 16px auto",
-
-    display: "flex",
-
-    justifyContent: "space-between",
-
-    alignItems: "flex-start",
-
-    gap: "14px",
-
-  },
-
-  titleRow: { display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" },
-
-  pageTitle: { margin: 0, fontSize: "28px", letterSpacing: "0.2px" },
-
-  badge: {
-
-    padding: "6px 10px",
-
-    borderRadius: "999px",
-
-    background: "rgba(255,255,255,0.08)",
-
-    border: "1px solid rgba(255,255,255,0.12)",
-
-    fontSize: "12px",
-
-  },
-
-  subText2: { margin: "6px 0 0 0", color: "rgba(229,231,235,0.75)", fontSize: "13px" },
-
-  actionsRight: { display: "flex", gap: "10px", alignItems: "center" },
-
-  card: {
-
-    maxWidth: "1250px",
-
-    margin: "0 auto",
-
-    background: "rgba(255,255,255,0.06)",
-
-    border: "1px solid rgba(255,255,255,0.10)",
-
-    borderRadius: "18px",
-
-    padding: "18px",
-
-    boxShadow: "0 20px 60px rgba(0,0,0,0.35)",
-
-    backdropFilter: "blur(10px)",
-
-  },
-
-  filters: {
-
-    display: "flex",
-
-    gap: "12px",
-
-    alignItems: "flex-end",
-
-    flexWrap: "wrap",
-
-    paddingBottom: "14px",
-
-    borderBottom: "1px solid rgba(255,255,255,0.10)",
-
-    marginBottom: "14px",
-
-  },
-
-  selectWrap: { display: "flex", flexDirection: "column", gap: "6px" },
-
-  label: { fontSize: "12px", color: "rgba(229,231,235,0.7)" },
-
-  dropdown: {
-
-    padding: "12px 12px",
-
-    width: "320px",
-
-    borderRadius: "12px",
-
-    border: "1px solid rgba(255,255,255,0.12)",
-
-    outline: "none",
-
-    background: "rgba(17,24,39,0.55)",
-
-    color: "#e5e7eb",
-
-  },
-
-  primaryBtn: {
-
-    padding: "12px 14px",
-
-    borderRadius: "12px",
-
-    border: "1px solid rgba(59,130,246,0.35)",
-
-    background: "linear-gradient(135deg, rgba(59,130,246,0.95), rgba(37,99,235,0.85))",
-
-    color: "#fff",
-
-    cursor: "pointer",
-
-    fontWeight: 700,
-
-  },
-
-  secondaryBtn: {
-
-    padding: "12px 14px",
-
-    borderRadius: "12px",
-
-    border: "1px solid rgba(255,255,255,0.14)",
-
-    background: "rgba(255,255,255,0.06)",
-
-    color: "#fff",
-
-    cursor: "pointer",
-
-    fontWeight: 700,
-
-  },
-
-  dangerBtn: {
-
-    padding: "12px 14px",
-
-    borderRadius: "12px",
-
-    border: "1px solid rgba(239,68,68,0.35)",
-
-    background: "linear-gradient(135deg, rgba(239,68,68,0.95), rgba(220,38,38,0.85))",
-
-    color: "#fff",
-
-    cursor: "pointer",
-
-    fontWeight: 800,
-
-  },
-
-  tableWrap: { width: "100%", overflowX: "auto" },
-
-  table: {
-
-    width: "100%",
-
-    borderCollapse: "separate",
-
-    borderSpacing: "0",
-
-    overflow: "hidden",
-
-    borderRadius: "14px",
-
-  },
-
-  th: {
-
-    textAlign: "left",
-
-    padding: "14px 12px",
-
-    fontWeight: 800,
-
-    fontSize: "13px",
-
-    background: "rgba(255,255,255,0.08)",
-
-    borderBottom: "1px solid rgba(255,255,255,0.10)",
-
-    position: "sticky",
-
-    top: 0,
-
-    backdropFilter: "blur(10px)",
-
-    color: "rgba(255,255,255,0.92)",
-
-  },
-
-  tr: { background: "rgba(255,255,255,0.03)" },
-
-  td: {
-
-    padding: "12px",
-
-    borderBottom: "1px solid rgba(255,255,255,0.08)",
-
-    color: "rgba(229,231,235,0.92)",
-
-    fontSize: "13px",
-
-    verticalAlign: "middle",
-
-  },
-
-  tdStrong: {
-
-    padding: "12px",
-
-    borderBottom: "1px solid rgba(255,255,255,0.08)",
-
-    color: "#fff",
-
-    fontSize: "13px",
-
-    verticalAlign: "middle",
-
-    fontWeight: 700,
-
-  },
-
-  nameCell: { display: "flex", alignItems: "center", gap: "10px" },
-
-  avatar: {
-
-    height: "36px",
-
-    width: "36px",
-
-    borderRadius: "12px",
-
-    display: "grid",
-
-    placeItems: "center",
-
-    background: "linear-gradient(135deg, rgba(16,185,129,0.9), rgba(59,130,246,0.8))",
-
-    color: "#fff",
-
-    fontWeight: 900,
-
-    border: "1px solid rgba(255,255,255,0.20)",
-
-  },
-
-  nameText: { fontWeight: 800, lineHeight: 1.1 },
-
-  smallText: { fontSize: "12px", color: "rgba(229,231,235,0.65)", marginTop: "2px" },
-
-  marksPill: {
-
-    display: "inline-block",
-
-    padding: "6px 10px",
-
-    borderRadius: "999px",
-
-    background: "rgba(59,130,246,0.16)",
-
-    border: "1px solid rgba(59,130,246,0.25)",
-
-    fontWeight: 800,
-
-    color: "#dbeafe",
-
-    fontSize: "12px",
-
-  },
-
-  btnRow: { display: "flex", gap: "8px", flexWrap: "wrap" },
-
-  viewBtn: {
-
-    padding: "8px 10px",
-
-    borderRadius: "10px",
-
-    border: "1px solid rgba(255,255,255,0.14)",
-
-    background: "rgba(255,255,255,0.06)",
-
-    color: "#fff",
-
-    cursor: "pointer",
-
-    fontWeight: 800,
-
-  },
-
-  questionsBtn: {
-
-    padding: "8px 10px",
-
-    borderRadius: "10px",
-
-    border: "1px solid rgba(59,130,246,0.35)",
-
-    background: "rgba(59,130,246,0.18)",
-
-    color: "#dbeafe",
-
-    cursor: "pointer",
-
-    fontWeight: 900,
-
-  },
-
-  printBtn: {
-
-    padding: "8px 10px",
-
-    borderRadius: "10px",
-
-    border: "1px solid rgba(255,255,255,0.14)",
-
-    background: "rgba(17,24,39,0.55)",
-
-    color: "#fff",
-
-    cursor: "pointer",
-
-    fontWeight: 800,
-
-  },
-
-  deleteBtn: {
-
-    padding: "8px 10px",
-
-    borderRadius: "10px",
-
-    border: "1px solid rgba(239,68,68,0.35)",
-
-    background: "rgba(239,68,68,0.18)",
-
-    color: "#fecaca",
-
-    cursor: "pointer",
-
-    fontWeight: 900,
-
-  },
-
-  emptyState: { padding: "34px 10px", textAlign: "center" },
-
-  emptyIcon: {
-
-    fontSize: "34px",
-
-    width: "60px",
-
-    height: "60px",
-
-    borderRadius: "18px",
-
-    margin: "0 auto 10px auto",
-
-    display: "grid",
-
-    placeItems: "center",
-
-    background: "rgba(255,255,255,0.06)",
-
-    border: "1px solid rgba(255,255,255,0.10)",
-
-  },
-
-  muted: { color: "rgba(229,231,235,0.65)", margin: 0 },
-
-  infoText: { color: "rgba(229,231,235,0.75)" },
-
-  modalOverlay: {
-    boxSizing: "border-box",
-
-    position: "fixed",
-
-    top: 0,
-
-    left: 0,
-
-    width: "100%",
-
-    height: "100%",
-
-    background: "rgba(0,0,0,0.6)",
-
-    display: "flex",
-
-    justifyContent: "center",
-
-    alignItems: "center",
-
-    padding: "16px",
-
-    zIndex: 50,
-
-  },
-
-  modal: {
-
-    width: "min(1050px, 100%)",
-    maxHeight: "92vh",
-    display: "flex",
-    flexDirection: "column",
-    boxSizing: "border-box",
-
-    background: "#111c2e",
-
-    border: "1px solid rgba(255,255,255,0.12)",
-
-    borderRadius: "18px",
-
-    boxShadow: "0 25px 80px rgba(0,0,0,0.55)",
-
-    overflow: "hidden",
-
-    color: "#e5e7eb",
-
-  },
-
-  modalHeader: {
-
-    padding: "14px 16px",
-
-    borderBottom: "1px solid rgba(255,255,255,0.10)",
-
-    display: "flex",
-
-    alignItems: "center",
-
-    justifyContent: "space-between",
-
-    gap: "12px",
-
-  },
-
-  xBtn: {
-
-    width: "40px",
-
-    height: "40px",
-
-    borderRadius: "12px",
-
-    border: "1px solid rgba(255,255,255,0.12)",
-
-    background: "rgba(255,255,255,0.06)",
-
-    color: "#fff",
-
-    cursor: "pointer",
-
-    fontWeight: 900,
-
-  },
-
-  modalBody: { padding: "22px", overflowY: "auto", minHeight: 0, flex: 1 },
-
-  metaGrid: {
-
-    display: "grid",
-
-    gridTemplateColumns: "repeat(auto-fit, minmax(155px, 1fr))",
-
-    gap: "10px",
-
-    marginBottom: "14px",
-
-  },
-
-  metaCard: {
-
-    padding: "12px",
-
-    borderRadius: "14px",
-
-    background: "rgba(255,255,255,0.05)",
-
-    border: "1px solid rgba(255,255,255,0.10)",
-
-  },
-
-  metaLabel: { fontSize: "12px", color: "rgba(229,231,235,0.65)" },
-
-  metaValue: { fontSize: "13px", fontWeight: 900, marginTop: "4px" },
-
-  answersBox: {
-
-    padding: "12px",
-
-    borderRadius: "14px",
-
-    background: "rgba(255,255,255,0.05)",
-
-    border: "1px solid rgba(255,255,255,0.10)",
-
-  },
-
-  answerList: { margin: 0, paddingLeft: "0", listStyle: "none" },
-
-  answerItem: {
-
-    display: "flex",
-
-    gap: "10px",
-
-    padding: "10px",
-
-    borderRadius: "12px",
-
-    border: "1px solid rgba(255,255,255,0.08)",
-
-    background: "rgba(0,0,0,0.12)",
-
-    marginBottom: "8px",
-
-    alignItems: "flex-start",
-
-  },
-
-  qBadge: {
-
-    padding: "4px 10px",
-
-    borderRadius: "999px",
-
-    background: "rgba(16,185,129,0.18)",
-
-    border: "1px solid rgba(16,185,129,0.28)",
-
-    color: "#bbf7d0",
-
-    fontWeight: 900,
-
-    fontSize: "12px",
-
-    whiteSpace: "nowrap",
-
-    marginTop: "1px",
-
-  },
-
-  modalFooter: {
-    padding: "14px 22px",
-    borderTop: "1px solid #334155",
-    background: "#111c2e",
-    flexShrink: 0,
-    display: "flex",
-
-    gap: "10px",
-
-    justifyContent: "flex-end",
-
-    flexWrap: "wrap",
-
-    marginTop: "14px",
-
-  },
-
-  qBlock: {
-
-    padding: "20px",
-
-    borderRadius: "14px",
-
-    border: "1px solid rgba(255,255,255,0.10)",
-
-    background: "rgba(0,0,0,0.10)",
-
-    marginBottom: "10px",
-
-  },
-
-  qLine: { display: "flex", gap: "10px", alignItems: "flex-start" },
-
-  optLine: {
-
-    padding: "8px 10px",
-
-    borderRadius: "12px",
-
-    border: "1px solid rgba(255,255,255,0.08)",
-
-    background: "rgba(255,255,255,0.04)",
-
-    marginBottom: "8px",
-
-    fontSize: "13px",
-
-  },
-
-  optCorrect: {
-
-    border: "1px solid rgba(34,197,94,0.35)",
-
-    background: "rgba(34,197,94,0.12)",
-
-  },
-
-  optChosen: {
-
-    border: "1px solid rgba(251,191,36,0.35)",
-
-    background: "rgba(251,191,36,0.10)",
-
-  },
-
-  answerMeta: {
-
-    marginTop: 8,
-
-    fontSize: "13px",
-
-    color: "rgba(229,231,235,0.92)",
-
-  },
-
-  footerNote: {
-
-    maxWidth: "1250px",
-
-    margin: "14px auto 0 auto",
-
-    color: "rgba(229,231,235,0.65)",
-
-    fontSize: "12px",
-
-    textAlign: "center",
-
-  },
-
+const btn={padding:"10px 12px",borderRadius:10,border:"1px solid rgba(255,255,255,.14)",cursor:"pointer",fontWeight:800,color:"#fff",background:"#233247"};
+const styles={
+  loginContainer:{minHeight:"100vh",display:"grid",placeItems:"center",background:"radial-gradient(circle at 10% 10%,#0f172a,#111827,#0b1220)",color:"#e5e7eb",padding:24},
+  loginCard:{width:"min(520px,100%)",boxSizing:"border-box",padding:22,borderRadius:18,background:"rgba(255,255,255,.06)",border:"1px solid rgba(255,255,255,.10)",boxShadow:"0 20px 60px #0005"},
+  input:{width:"100%",boxSizing:"border-box",padding:12,borderRadius:10,background:"#0f172a",color:"white",border:"1px solid #475569",margin:"12px 0"},
+  page:{minHeight:"100vh",padding:"26px",background:"radial-gradient(circle at 10% 10%,#0f172a,#111827,#0b1220)",color:"#e5e7eb",fontFamily:"system-ui,sans-serif"},
+  topBar:{maxWidth:1250,margin:"0 auto 16px",display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:14,flexWrap:"wrap"},
+  card:{maxWidth:1250,margin:"0 auto",padding:18,borderRadius:18,background:"rgba(255,255,255,.06)",border:"1px solid rgba(255,255,255,.10)",boxShadow:"0 20px 60px #0005"},
+  filters:{display:"flex",alignItems:"flex-end",flexWrap:"wrap",gap:12,paddingBottom:14,borderBottom:"1px solid #334155",marginBottom:14},
+  filterLabel:{display:"flex",flexDirection:"column",gap:6,fontSize:13},dropdown:{maxWidth:"100%",width:340,padding:12,borderRadius:12,background:"#111827",color:"#e5e7eb",border:"1px solid #475569"},
+  primaryBtn:{...btn,background:"#2563eb"},secondaryBtn:btn,dangerBtn:{...btn,background:"#7f1d1d",color:"#fecaca"},questionsBtn:{...btn,background:"#1e3a5f",color:"#dbeafe"},evaluateBtn:{...btn,background:"#047857",border:"1px solid #34d399"},evaluatedBtn:{...btn,background:"#dcfce7",color:"#166534"},
+  banner:{padding:14,borderRadius:12,background:"#162c3b",border:"1px solid #31516a",marginBottom:16,lineHeight:1.6,fontSize:13},
+  muted:{color:"#aab7c8",fontSize:13,margin:"4px 0"},table:{width:"100%",borderCollapse:"collapse",minWidth:900},th:{textAlign:"left",padding:"14px 12px",fontSize:13,background:"#263447"},td:{padding:12,borderBottom:"1px solid #334155",fontSize:13,verticalAlign:"middle"},btnRow:{display:"flex",gap:7,flexWrap:"wrap"},marksPill:{display:"inline-block",padding:"6px 10px",borderRadius:10,background:"#1e3a5f",color:"#dbeafe",fontWeight:800,fontSize:12},emptyState:{textAlign:"center",padding:35},
+  modalOverlay:{position:"fixed",inset:0,display:"flex",alignItems:"center",justifyContent:"center",padding:16,background:"#0009",zIndex:50,boxSizing:"border-box"},modal:{width:"min(1050px,100%)",maxHeight:"92vh",display:"flex",flexDirection:"column",overflow:"hidden",background:"#111c2e",borderRadius:18,border:"1px solid #334155",boxShadow:"0 25px 80px #0008"},modalHeader:{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"14px 16px",borderBottom:"1px solid #334155",gap:12},modalBody:{padding:22,overflowY:"auto",minHeight:0,flex:1},modalFooter:{display:"flex",justifyContent:"flex-end",flexWrap:"wrap",gap:10,padding:"14px 22px",borderTop:"1px solid #334155",flexShrink:0},
+  metaGrid:{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(155px,1fr))",gap:10,marginBottom:14},metaCard:{padding:12,background:"#1a293b",border:"1px solid #334155",borderRadius:14},reviewSummary:{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(160px,1fr))",gap:18,padding:20,marginBottom:16,background:"#162c3b",border:"1px solid #31516a",borderRadius:14},score:{display:"block",fontSize:22,marginTop:6},
+  qBlock:{padding:20,borderRadius:14,border:"1px solid #334155",background:"#0f1929",marginBottom:12},qLine:{display:"flex",alignItems:"flex-start",gap:10,lineHeight:1.6,marginBottom:10},qBadge:{padding:"4px 10px",borderRadius:99,background:"#134e4a",color:"#bbf7d0",fontWeight:900,whiteSpace:"nowrap"},pointBadge:{padding:"4px 9px",background:"#293b50",color:"#dbeafe",borderRadius:7,fontSize:12,flexShrink:0},optLine:{padding:"8px 10px",borderRadius:10,border:"1px solid #334155",background:"#1a293b",marginBottom:8},optCorrect:{background:"#164638",borderColor:"#22c55e"},optChosen:{outline:"2px solid #fbbf24"},responseLabel:{fontSize:11,textTransform:"uppercase",letterSpacing:1,color:"#93c5fd",fontWeight:800,margin:"14px 0 8px"},responseText:{whiteSpace:"pre-wrap",overflowWrap:"anywhere",fontFamily:"ui-monospace,monospace",lineHeight:1.7,color:"#f1f5f9",background:"#0b1321",padding:12,borderRadius:8},rubric:{marginTop:14,padding:14,borderRadius:10,background:"#182e3d",border:"1px solid #31516a",fontSize:13,lineHeight:1.6},markRow:{display:"flex",justifyContent:"flex-end",borderTop:"1px solid #334155",marginTop:14,paddingTop:14},markLabel:{display:"flex",alignItems:"center",gap:10,fontWeight:700},markInput:{width:80,padding:10,borderRadius:8,border:"1px solid #60a5fa",background:"#0f172a",color:"white",fontSize:17,fontWeight:700},footerNote:{textAlign:"center",fontSize:12,color:"#94a3b8",marginTop:14},
 };
