@@ -1,19 +1,23 @@
+"use client";
+
 import { useState, useEffect, useMemo, useRef } from "react";
 
 import { db } from "../firebase";
 
 import { doc, runTransaction, updateDoc, serverTimestamp } from "firebase/firestore";
 
-// Fixed availability window: 16 December 2026, 1:30 PM–6:00 PM IST.
-const ASSESSMENT_OPENS_AT = Date.parse("2026-12-16T13:30:00+05:30");
-const ASSESSMENT_CLOSES_AT = Date.parse("2026-12-16T18:00:00+05:30");
+// Fixed availability window: 19 December 2026, 11:30 AM–12:30 PM IST.
+const ASSESSMENT_OPENS_AT = Date.parse("2026-12-19T11:30:00+05:30");
+const ASSESSMENT_CLOSES_AT = Date.parse("2026-12-19T12:30:00+05:30");
 const WAITING_ROOM_OPEN_AT = ASSESSMENT_OPENS_AT - 5 * 60 * 1000;
+const TOTAL_DURATION_MIN = 60;
+const TOTAL_DURATION_SEC = TOTAL_DURATION_MIN * 60;
 const PRESTART_COUNTDOWN_SECONDS = 10;
 const RULE_SLIDE_SECONDS = 4;
 const RULE_SLIDES = [
   { icon: "⛔", title: "NO COPYING", detail: "Copying assessment questions is not allowed.", note: "Read carefully and answer independently.", accent: "#fbbf24" },
   { icon: "▣", title: "NO SCREEN SWITCHING", detail: "Do not switch tabs, minimize or leave the exam window.", note: "Detected violations will automatically submit your assessment.", accent: "#fb7185" },
-  { icon: "⏱", title: `TIME LIMIT: 60 MINUTES`, detail: "Your assessment will automatically submit when your timer ends or at 06:00 PM IST, whichever comes first.", note: "Complete your answers before the timer reaches zero.", accent: "#67e8f9" },
+  { icon: "⏱", title: `TIME LIMIT: 60 MINUTES`, detail: "Your assessment will automatically submit when your timer ends or at 12:30 PM IST, whichever comes first.", note: "Complete your answers before the timer reaches zero.", accent: "#67e8f9" },
 ];
 const RULES_DURATION = RULE_SLIDES.length * RULE_SLIDE_SECONDS;
 
@@ -22,10 +26,10 @@ const normalizeId = value => String(value).normalize("NFKC").replace(/\s+/g, "")
 const normalizeCollege = value => String(value).normalize("NFKC").trim().replace(/\s+/g, " ").toUpperCase();
 const isAssessmentOpen = (time = Date.now()) => time >= ASSESSMENT_OPENS_AT && time < ASSESSMENT_CLOSES_AT;
 const getScheduleNotice = (time = Date.now()) => isAssessmentOpen(time)
-  ? "Assessment is OPEN until 06:00 PM IST. You have up to 60 minutes, subject to the closing time."
+  ? "Assessment is OPEN until 12:30 PM IST. You have up to 60 minutes, subject to the closing time."
   : time < ASSESSMENT_OPENS_AT
-    ? "Assessment opens on 16 December 2026 at 01:30 PM (IST)."
-    : "Assessment is CLOSED. The session ended at 06:00 PM IST on 16 December 2026.";
+    ? "Assessment opens on 19 December 2026 at 11:30 AM (IST)."
+    : "Assessment is CLOSED. The session ended at 12:30 PM IST on 19 December 2026.";
 const getAttemptDocRef = (data) => {
   const identity = data.participantType === "employee"
     ? ["employee", normalizeId(data.employeeId)]
@@ -78,11 +82,6 @@ export default function QuizPage() {
 
   const QUIZ_OVER = false;
 
-  // Individual test duration: 60 minutes.
-
-  const TOTAL_DURATION_MIN = 60;
-
-  const TOTAL_DURATION_SEC = TOTAL_DURATION_MIN * 60;
 
   const [quizStarted, setQuizStarted] = useState(false);
 
@@ -3461,7 +3460,7 @@ const questions = useMemo(
             </div>
             <div style={{ marginTop: 32, maxWidth: 400, fontSize: isMobile ? 14 : 17,
               fontWeight: 600, lineHeight: 1.5 }}>
-              Your assessment begins when the countdown reaches zero. You have up to {TOTAL_DURATION_MIN} minutes, until 06:00 PM IST at the latest.
+              Your assessment begins when the countdown reaches zero. You have up to {TOTAL_DURATION_MIN} minutes, until 12:30 PM IST at the latest.
             </div>
           </div>
         )}
@@ -3504,7 +3503,7 @@ const questions = useMemo(
                   ))}
                 </div>
                 <div aria-hidden="true" style={{ height: 6, background: "#e2e8f0", borderRadius: 999, overflow: "hidden", maxWidth: 320, margin: "0 auto 14px" }}><div style={{ height: "100%", width: `${waitingProgress}%`, background: "#c0392b", borderRadius: 999, transition: "width 0.5s linear" }} /></div>
-                <div style={{ fontSize: 14, fontWeight: 700 }}>Opens at 01:30 PM IST</div>
+                <div style={{ fontSize: 14, fontWeight: 700 }}>Opens at 11:30 AM IST</div>
                 <p style={{ fontSize: 13, color: "#475569", margin: "8px 0 0", lineHeight: 1.5 }}>Please fill in your participant details and review the instructions. The Start Assessment button will become available automatically. No refresh required.</p>
               </section>
             ) : (<div
@@ -3524,7 +3523,7 @@ const questions = useMemo(
             >
               {QUIZ_OVER ? "Assessment is currently unavailable." : getScheduleNotice(nowMs)}
               <div style={{ fontSize: 13, fontWeight: 500, marginTop: 4 }}>
-                Available on 16 December 2026 · 01:30 PM – 06:00 PM IST
+                Available on 19 December 2026 · 11:30 AM – 12:30 PM IST
               </div>
             </div>)}
 
@@ -3552,8 +3551,8 @@ const questions = useMemo(
 
               </li>
 
-              <li>The quiz is available on 16 December 2026 from 01:30 PM to 06:00 PM (IST).</li>
-              <li>The assessment will auto-submit 60 minutes after the introductory countdown ends or at 06:00 PM IST, whichever comes first. Only one attempt per participant identity is permitted.</li>
+              <li>The quiz is available on 19 December 2026 from 11:30 AM to 12:30 PM (IST).</li>
+              <li>The assessment will auto-submit 60 minutes after the introductory countdown ends or at 12:30 PM IST, whichever comes first. Only one attempt per participant identity is permitted.</li>
 
               <li>On supported browsers, Start Assessment opens fullscreen. Exiting fullscreen, switching tabs, minimizing, or moving to another window will automatically submit the assessment.</li>
               <li>Browsers and operating systems do not permit websites to disable Home, minimize, or app switching. Some mobile browsers cannot enter true fullscreen.</li>
